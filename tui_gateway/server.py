@@ -7161,23 +7161,73 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
     return {"attempt": attempt, "interrupted_at": marker["started_at"]}
 
 
+_CLIENT_PROMPT_ID_LIMIT = 256
+_CLIENT_PROMPT_DEDUPE_LIMIT = 4096
+
+
+def _normalize_client_prompt_id(value: Any) -> str | None:
+    """Return a bounded opaque idempotency key supplied by a client."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    return value if len(value) <= _CLIENT_PROMPT_ID_LIMIT else None
+
+
+def _claim_client_prompt_id(session: dict, client_prompt_id: str | None) -> bool:
+    """Claim a client prompt exactly once for the lifetime of a live session.
+
+    Callers hold ``history_lock``. A bounded insertion-ordered map prevents a
+    renderer remount, websocket retry, or foreground/background drain race from
+    accepting the same persisted queue row more than once.
+    """
+    if not client_prompt_id:
+        return True
+    accepted = session.get("_accepted_client_prompt_ids")
+    if not isinstance(accepted, dict):
+        accepted = {}
+        session["_accepted_client_prompt_ids"] = accepted
+    if client_prompt_id in accepted:
+        return False
+    accepted[client_prompt_id] = time.time()
+    while len(accepted) > _CLIENT_PROMPT_DEDUPE_LIMIT:
+        accepted.pop(next(iter(accepted)))
+    return True
+
+
+def _release_client_prompt_id(session: dict, client_prompt_id: str | None) -> None:
+    """Release a claim when acceptance fails before a turn can be dispatched."""
+    if not client_prompt_id:
+        return
+    accepted = session.get("_accepted_client_prompt_ids")
+    if isinstance(accepted, dict):
+        accepted.pop(client_prompt_id, None)
+
+
 def _enqueue_prompt(
     session: dict,
     text: Any,
     transport: Any,
     image_paths: list[str] | None = None,
+    *,
+    client_prompt_id: str | None = None,
+    preserve_boundary: bool = False,
 ) -> None:
     """Stash a message to run as the very next turn once the live one ends.
 
     Used when a prompt arrives mid-turn (see ``_handle_busy_submit``). Text-only
     arrivals share a slot and merge losslessly (mirroring the consecutive-user
-    merge in ``repair_message_sequence``). Image-bearing submissions stay as
-    separate envelopes, so their attachment ownership and chronology survive.
+    merge in ``repair_message_sequence``). Explicit client queue rows preserve
+    their boundary and stay as separate FIFO envelopes. Image-bearing
+    submissions also stay separate, so attachment ownership and chronology survive.
     ``transport`` is pinned so the drained turn streams back to the client that
     sent it even if the session transport is rebound meanwhile.
     """
     image_paths = list(image_paths or [])
     queued = {"text": text, "transport": transport}
+    if client_prompt_id:
+        queued["client_prompt_id"] = client_prompt_id
     if image_paths:
         queued["image_paths"] = image_paths
     existing = session.get("queued_prompt")
@@ -7186,8 +7236,10 @@ def _enqueue_prompt(
         and isinstance(existing.get("text"), str)
         and isinstance(text, str)
         and not existing.get("image_paths")
+        and not existing.get("client_prompt_id")
         and not image_paths
         and not session.get("queued_prompts")
+        and not preserve_boundary
     ):
         prev = existing["text"]
         existing["text"] = f"{prev}\n\n{text}" if prev and text else (prev or text)
@@ -7234,7 +7286,13 @@ def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
 
 
 def _handle_busy_submit(
-    rid, sid: str, session: dict, text: Any, transport: Any, queued: bool = False
+    rid,
+    sid: str,
+    session: dict,
+    text: Any,
+    transport: Any,
+    queued: bool = False,
+    client_prompt_id: str | None = None,
 ) -> dict | None:
     """Apply the ``display.busy_input_mode`` policy to a prompt that lands while
     a turn is in flight, instead of rejecting it with ``session busy``.
@@ -7265,6 +7323,16 @@ def _handle_busy_submit(
     with session["history_lock"]:
         if not session.get("running"):
             return None
+        if not _claim_client_prompt_id(session, client_prompt_id):
+            logger.info(
+                "prompt.submit: duplicate client_prompt_id ignored for session %s: %s",
+                sid,
+                client_prompt_id,
+            )
+            return _ok(
+                rid,
+                {"status": "duplicate", "client_prompt_id": client_prompt_id},
+            )
         image_paths = list(session.get("attached_images", []))
         if image_paths:
             # Claim at submission time. A later paste must not be consumed by
@@ -7306,8 +7374,16 @@ def _handle_busy_submit(
         if not session.get("running"):
             if image_paths:
                 session["attached_images"] = image_paths + list(session.get("attached_images", []))
+            _release_client_prompt_id(session, client_prompt_id)
             return None
-        _enqueue_prompt(session, text, transport, image_paths=image_paths)
+        _enqueue_prompt(
+            session,
+            text,
+            transport,
+            image_paths=image_paths,
+            client_prompt_id=client_prompt_id,
+            preserve_boundary=queued,
+        )
         session["last_active"] = time.time()
 
     # Attachments need a separate model invocation. Queue them without

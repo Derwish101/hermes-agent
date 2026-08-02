@@ -71,6 +71,7 @@ def _(rid, params: dict) -> dict:
     sid = params.get("session_id", "")
     raw_text = params.get("text", "")
     text = sanitize_user_prompt_text(raw_text) if isinstance(raw_text, str) else raw_text
+    client_prompt_id = _normalize_client_prompt_id(params.get("client_prompt_id"))
     # Typed bare stop phrase while backend voice mode is active ends the
     # voice chat instead of sending "stop" to the agent — the typed twin of
     # the spoken stop phrase (PR #73106), applied at the ONE server-side
@@ -142,6 +143,7 @@ def _(rid, params: dict) -> dict:
         busy_response = _handle_busy_submit(
             rid, sid, session, text, busy_transport,
             queued=bool(params.get("queued")),
+            client_prompt_id=client_prompt_id,
         )
         if busy_response is not None:
             return busy_response
@@ -238,6 +240,16 @@ def _(rid, params: dict) -> dict:
                     )
             session["history"] = truncated
             session["history_version"] = int(session.get("history_version", 0)) + 1
+        if not _claim_client_prompt_id(session, client_prompt_id):
+            logger.info(
+                "prompt.submit: duplicate client_prompt_id ignored for session %s: %s",
+                sid,
+                client_prompt_id,
+            )
+            return _ok(
+                rid,
+                {"status": "duplicate", "client_prompt_id": client_prompt_id},
+            )
         session["running"] = True
         session["_turn_cancel_requested"] = False
         session["last_active"] = time.time()
@@ -268,6 +280,7 @@ def _(rid, params: dict) -> dict:
             session["running"] = False
             session["last_active"] = time.time()
             _clear_inflight_turn(session)
+            _release_client_prompt_id(session, client_prompt_id)
         if is_disk_full_error(exc):
             return _err(
                 rid,

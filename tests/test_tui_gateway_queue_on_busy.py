@@ -52,9 +52,76 @@ def test_enqueue_preserves_order_after_an_image_turn():
     ]
 
 
+def test_legacy_text_only_busy_arrivals_still_merge_losslessly():
+    session = _session()
+    server._enqueue_prompt(session, "first correction", "ws-1")
+    server._enqueue_prompt(session, "second correction", "ws-1")
+
+    assert session["queued_prompt"] == {
+        "text": "first correction\n\nsecond correction",
+        "transport": "ws-1",
+    }
 
 
-# ── _handle_busy_submit (policy) ───────────────────────────────────────────
+def test_explicit_queue_burst_is_idempotent_and_preserves_prompt_boundaries(monkeypatch):
+    """Renderer re-fires must not turn two queue rows into one prompt bomb.
+
+    This reproduces a real Desktop failure: the first persisted queue row was
+    submitted seven times and the second nine times while a turn was still
+    running. Each row has one stable client id, so the gateway must accept each
+    logical row exactly once and retain them as two FIFO turns.
+    """
+    monkeypatch.setattr(server, "_load_busy_input_mode", lambda: "interrupt")
+    session = _session(running=True)
+    server._sessions["sid"] = session
+
+    try:
+        first = [
+            server._methods["prompt.submit"](
+                f"first-{index}",
+                {
+                    "session_id": "sid",
+                    "text": "first queued task",
+                    "queued": True,
+                    "client_prompt_id": "desktop-queue-first",
+                },
+            )
+            for index in range(7)
+        ]
+        second = [
+            server._methods["prompt.submit"](
+                f"second-{index}",
+                {
+                    "session_id": "sid",
+                    "text": "second queued task",
+                    "queued": True,
+                    "client_prompt_id": "desktop-queue-second",
+                },
+            )
+            for index in range(9)
+        ]
+    finally:
+        server._sessions.pop("sid", None)
+
+    assert first[0]["result"]["status"] == "queued"
+    assert all(response["result"]["status"] == "duplicate" for response in first[1:])
+    assert second[0]["result"]["status"] == "queued"
+    assert all(response["result"]["status"] == "duplicate" for response in second[1:])
+    assert session["queued_prompt"] == {
+        "text": "first queued task",
+        "transport": None,
+        "client_prompt_id": "desktop-queue-first",
+    }
+    assert session["queued_prompts"] == [
+        {
+            "text": "second queued task",
+            "transport": None,
+            "client_prompt_id": "desktop-queue-second",
+        }
+    ]
+
+
+# ── _handle_busy_submit (policy) ────────────────────────────────────────────
 
 def test_busy_interrupt_mode_redirects_active_turn(monkeypatch):
     monkeypatch.setattr(server, "_load_busy_input_mode", lambda: "interrupt")

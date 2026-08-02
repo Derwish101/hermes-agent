@@ -65,11 +65,18 @@ describe('useComposerQueue park integration', () => {
   })
 
   it('auto-drains an unparked queue once idle', async () => {
-    enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'flows' })
+    const entry = enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'flows' })!
 
     const { onSubmit } = renderQueueHook()
 
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
+    expect(onSubmit).toHaveBeenCalledWith('flows', {
+      attachments: [],
+      clientPromptId: entry.id,
+      fromQueue: true,
+      sessionId: 'rt-session-queue-hook',
+      storedSessionId: SESSION_KEY
+    })
     expect(getQueuedPrompts(SESSION_KEY)).toHaveLength(0)
   })
 

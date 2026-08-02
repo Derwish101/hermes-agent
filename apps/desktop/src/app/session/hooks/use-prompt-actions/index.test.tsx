@@ -1705,12 +1705,16 @@ describe('usePromptActions submit / queue drain semantics', () => {
       />
     )
 
-    const accepted = await handle!.submitText('queued message', { fromQueue: true })
+    const accepted = await handle!.submitText('queued message', {
+      clientPromptId: 'desktop-queue-1',
+      fromQueue: true
+    })
 
     expect(accepted).toBe(true)
     expect(requestGateway).toHaveBeenCalledWith(
       'prompt.submit',
       {
+        client_prompt_id: 'desktop-queue-1',
         queued: true,
         session_id: RUNTIME_SESSION_ID,
         text: 'queued message'

@@ -386,6 +386,10 @@ export function visibleUserIndexAtOrdinal(messages: readonly ChatMessage[], targ
 
 export interface SubmitTextOptions {
   attachments?: ComposerAttachment[]
+  /** Stable id of a persisted composer queue row. Forwarded to the gateway as
+   *  an idempotency key so remount/reconnect drain races cannot submit the same
+   *  logical queued prompt more than once. */
+  clientPromptId?: string
   /** The composer scope key that was actually loaded when this text was
    *  submitted (see use-composer-draft's activeQueueSessionKeyRef). Compared
    *  against the resolved submit target in sessionContextDrift — a mismatch

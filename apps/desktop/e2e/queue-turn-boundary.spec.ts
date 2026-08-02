@@ -13,7 +13,8 @@ import { type MockBackendFixture, setupMockBackend, waitForAppReady } from './fi
 import { MOCK_REPLY } from './mock-server'
 
 const ACTIVE_PROMPT = 'E2E_QUEUE_TURN_BOUNDARY_ACTIVE'
-const QUEUED_PROMPT = 'E2E_QUEUE_TURN_BOUNDARY_QUEUED'
+const FIRST_QUEUED_PROMPT = 'E2E_QUEUE_TURN_BOUNDARY_FIRST_QUEUED'
+const SECOND_QUEUED_PROMPT = 'E2E_QUEUE_TURN_BOUNDARY_SECOND_QUEUED'
 const STEER_PROMPT = 'E2E_STEER_TURN_BOUNDARY_CORRECTION'
 
 async function send(page: Page, text: string): Promise<void> {
@@ -81,15 +82,18 @@ test.describe('queued prompt turn boundary', () => {
 
     await send(page, ACTIVE_PROMPT)
     await mock.waitForHeldStream()
-    await queue(page, QUEUED_PROMPT)
-    await expect(page.getByText('1 Queued')).toBeVisible()
+    await queue(page, FIRST_QUEUED_PROMPT)
+    await queue(page, SECOND_QUEUED_PROMPT)
+    await expect(page.getByText('2 Queued')).toBeVisible()
 
     // The mock keeps the active SSE stream open, so a queued prompt has no
     // completed-turn boundary that could legitimately drain it. Wait past the
     // queue retry interval and assert the provider saw only the active turn.
     await page.waitForTimeout(1_000)
-    expect(mock.receivedPrompts.filter(prompt => prompt === QUEUED_PROMPT)).toHaveLength(0)
-    await expect(page.locator('[data-slot="aui_thread-viewport"]')).not.toContainText(QUEUED_PROMPT)
+    expect(mock.receivedPrompts.filter(prompt => prompt === FIRST_QUEUED_PROMPT)).toHaveLength(0)
+    expect(mock.receivedPrompts.filter(prompt => prompt === SECOND_QUEUED_PROMPT)).toHaveLength(0)
+    await expect(page.locator('[data-slot="aui_thread-viewport"]')).not.toContainText(FIRST_QUEUED_PROMPT)
+    await expect(page.locator('[data-slot="aui_thread-viewport"]')).not.toContainText(SECOND_QUEUED_PROMPT)
 
     mock.releaseHeldStream()
     await page.waitForFunction(
@@ -97,7 +101,14 @@ test.describe('queued prompt turn boundary', () => {
       MOCK_REPLY,
       { timeout: 60_000 }
     )
-    await expect.poll(() => mock.receivedPrompts.filter(prompt => prompt === QUEUED_PROMPT)).toHaveLength(1)
+    await expect.poll(() => mock.receivedPrompts.filter(prompt => prompt === FIRST_QUEUED_PROMPT)).toHaveLength(1)
+    await expect.poll(() => mock.receivedPrompts.filter(prompt => prompt === SECOND_QUEUED_PROMPT)).toHaveLength(1)
+
+    expect(
+      mock.receivedPrompts.filter(prompt =>
+        [ACTIVE_PROMPT, FIRST_QUEUED_PROMPT, SECOND_QUEUED_PROMPT].includes(prompt)
+      )
+    ).toEqual([ACTIVE_PROMPT, FIRST_QUEUED_PROMPT, SECOND_QUEUED_PROMPT])
   })
 
   test('places a steer prompt before the reply it redirects', async () => {
