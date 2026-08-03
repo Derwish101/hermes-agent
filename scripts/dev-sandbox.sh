@@ -10,6 +10,20 @@
 
 set -euo pipefail
 
+# Tracing, for when a failure inside the sandbox is opaque from outside.
+# HERMES_DEV_SANDBOX_TRACE=1 turns on `set -x` here, in the payload wrapper that
+# starts the proxy, and in the shell the sandbox execs -- the three layers where
+# things break confusingly. Off by default: the trace is loud and the normal
+# path is meant to be readable.
+DEV_SANDBOX_TRACE="${HERMES_DEV_SANDBOX_TRACE:-}"
+if [ -n "$DEV_SANDBOX_TRACE" ]; then
+  # Prefix trace lines so they are distinguishable from the payload's own
+  # output, and include the line number.
+  export PS4='+ [dev-sandbox:${LINENO}] '
+  set -x
+fi
+export HERMES_DEV_SANDBOX_TRACE="$DEV_SANDBOX_TRACE"
+
 # Stage 2: we are already inside the user+network namespaces that stage 1
 # created, at the target uid. bwrap therefore does NOT create a userns here —
 # it only needs the mount/pid namespaces. (`unshare --user` grants its creator
@@ -133,6 +147,7 @@ if [ "${1:-}" = "--internal-sandbox" ]; then
     --setenv GIT_SSL_CAINFO /work/certs/ca.pem \
     --setenv NODE_EXTRA_CA_CERTS /work/certs/real-ca.pem \
     --setenv OPENSSL_CONF /work/certs/openssl.cnf \
+    --setenv HERMES_DEV_SANDBOX_TRACE "$DEV_SANDBOX_TRACE" \
     --setenv HTTP_PROXY http://127.0.0.1:8080 \
     --setenv HTTPS_PROXY http://127.0.0.1:8080 \
     --setenv ALL_PROXY http://127.0.0.1:8080 \
@@ -142,6 +157,10 @@ if [ "${1:-}" = "--internal-sandbox" ]; then
     "${node_env[@]}" \
     "${electron_env[@]}" \
     -- "$DEV_SANDBOX_BASH" -ceu '
+      if [ -n "${HERMES_DEV_SANDBOX_TRACE:-}" ]; then
+        PS4="+ [sandbox-inner:${LINENO}] "
+        set -x
+      fi
       python3 /work/proxy.py /work/http /work/certs /work/certs/real-ca.pem >/work/logs/proxy.log 2>&1 &
       proxy_pid=$!
       cleanup() {
@@ -234,6 +253,15 @@ Fake github main always comes from this folder. If it has staged, unstaged, or
 non-ignored untracked changes, the sandbox warns and creates a temporary local
 commit containing them; it never stages or commits the real worktree.
 
+Environment:
+  HERMES_DEV_SANDBOX_DIR    Sandbox directory name, relative to the repo root
+                            (default: .hermes-sandbox).
+  HERMES_DEV_SANDBOX_TRACE  Set to 1 to `set -x` this script, the wrapper that
+                            starts the fake-internet proxy, and the installer
+                            wrapper. Use when a failure inside the sandbox is
+                            opaque from outside; trace lines are prefixed
+                            [dev-sandbox] / [sandbox-inner] / [sandbox-install].
+
 Examples:
   # create a sandbox, install this branch as `main`, and then drop to a shell,
   # skipping `hermes setup` & the browser tools for speed.
@@ -242,6 +270,9 @@ Examples:
   # Install the official upstream main. You're dropped into a shell where
   # you can run `hermes update`.
   scripts/dev-sandbox.sh install --persistent --from-main
+
+  # Same, with full tracing when something fails inexplicably.
+  HERMES_DEV_SANDBOX_TRACE=1 scripts/dev-sandbox.sh install --from-main
 
 EOF
 }
@@ -394,6 +425,10 @@ if [ "$INSTALL_SHORTCUT" = true ]; then
     cp -a "$INSTALLER_PATH" "$SANDBOX_ROOT/root/http/hermes-agent.nousresearch.com/install.sh"
   fi
   set -- bash -c '
+    if [ -n "${HERMES_DEV_SANDBOX_TRACE:-}" ]; then
+      PS4="+ [sandbox-install:${LINENO}] "
+      set -x
+    fi
     set +e
     curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- "$@"
     install_status=$?

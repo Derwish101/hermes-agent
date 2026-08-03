@@ -17,6 +17,7 @@
 #
 # Usage:
 #   tests/install/install-update-e2e.sh [--route update|installer|both] [--keep]
+#                                       [--trace]
 #
 # Requires a CLEAN worktree: every dev-sandbox invocation re-derives fake main
 # from the working copy, so uncommitted changes move the update target between
@@ -32,7 +33,8 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo 'error: --route needs a value' >&2; exit 1; }
       ROUTE="$2"; shift 2 ;;
     --keep) KEEP=true; shift ;;
-    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+    --trace) export HERMES_DEV_SANDBOX_TRACE=1; shift ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "error: unknown argument: $1" >&2; exit 1 ;;
   esac
 done

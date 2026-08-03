@@ -87,6 +87,11 @@ jobs:
           # copy into a fresh fake-main commit on every invocation, moving the
           # update target mid-run.
           HERMES_E2E_LOG_DIR: ${{ runner.temp }}/e2e-logs
+          # Nobody is watching this run interactively, and a failure inside the
+          # sandbox is otherwise near-impossible to diagnose from the outside
+          # (several rounds of this job reported only `curl: (35)`). Log volume
+          # is free here.
+          HERMES_DEV_SANDBOX_TRACE: '1'
 
       # The installer's own transcripts say far more than the assertion that
       # tripped when a real install breaks.
