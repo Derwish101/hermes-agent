@@ -107,6 +107,22 @@ logger = logging.getLogger(__name__)
 _INTERRUPT_SCAFFOLD_MARKER = "[This response was interrupted by a user correction.]"
 
 
+def _set_current_user_task(agent: Any, original_user_message: Any) -> str:
+    """Store only this turn's direct user-visible text for authorization.
+
+    API-only plugin/memory context is added later and therefore cannot enter
+    this value. Multimodal turns are flattened without image bytes.
+    """
+    if isinstance(original_user_message, str):
+        value = original_user_message
+    else:
+        from agent.message_content import flatten_message_text
+
+        value = flatten_message_text(original_user_message)
+    agent._current_user_task = value
+    return value
+
+
 def _restore_user_after_reference_handoff(
     messages: List[Dict[str, Any]], user_message: Any
 ) -> bool:
@@ -1836,6 +1852,12 @@ def run_conversation(
     _should_review_memory = _ctx.should_review_memory
     _plugin_user_context = _ctx.plugin_user_context
     _ext_prefetch_cache = _ctx.ext_prefetch_cache
+
+    # Preserve the exact direct instruction for recipient-visible action gates.
+    # Every turn overwrites this request-scoped value. Plugin/memory injections
+    # are deliberately excluded so generated context cannot masquerade as user
+    # authorization; child agents receive only their own user message.
+    _set_current_user_task(agent, original_user_message)
 
     # Commentary deduplication spans all provider continuations and tool calls
     # within one user turn, but must not suppress the same phrase next turn.
