@@ -11,9 +11,34 @@ from hermes_cli import runtime_provider as rp
 
 
 @pytest.fixture(autouse=True)
-def _no_live_builtin_provider_probes(monkeypatch):
-    """Keep picker tests offline: builtin-provider catalog fetches hit the network."""
+def _no_live_builtin_provider_probes(monkeypatch, tmp_path):
+    """Keep picker tests offline and isolate persistent model caches."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     monkeypatch.setattr("hermes_cli.models.fetch_api_models", lambda *_a, **_kw: None)
+
+    # Production discovery now passes through a disk-cached wrapper. Tests in
+    # this module patch fetch_api_models directly, so bypass the persistent
+    # cache while preserving that seam. Resolve the module attribute at call
+    # time so per-test monkeypatches remain effective.
+    def _uncached_fetch_api_models(*args, **kwargs):
+        kwargs.pop("cache_only", None)
+        from hermes_cli import models
+
+        return models.fetch_api_models(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "hermes_cli.models.cached_fetch_api_models", _uncached_fetch_api_models
+    )
+    # Localhost Ollama detection is a separate native discovery path. It must
+    # not contact a developer's real Ollama daemon during generic-provider
+    # model-switch tests.
+    monkeypatch.setattr(
+        "hermes_cli.models.should_use_ollama_native_catalog",
+        lambda *_a, **_kw: False,
+    )
+    monkeypatch.setattr(
+        "hermes_cli.models.fetch_ollama_local_models", lambda *_a, **_kw: None
+    )
     monkeypatch.setattr(
         "hermes_cli.models.cached_provider_model_ids", lambda *_a, **_kw: []
     )
