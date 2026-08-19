@@ -14,6 +14,7 @@ import textwrap
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -246,6 +247,125 @@ class TestRunJobScript:
         assert isinstance(success, bool)
         assert isinstance(output, str)
         assert output  # a message is always produced, never a silent drop
+
+
+class TestOutputValidatorScript:
+    """A post-agent validator rewrites the delivery surface from trusted evidence."""
+
+    def test_validator_receives_candidate_and_evidence(self, cron_env):
+        from cron.scheduler import _run_output_validator
+
+        validator = cron_env / "scripts" / "validator.py"
+        validator.write_text(
+            textwrap.dedent(
+                """\
+                import json, sys
+                envelope = json.load(sys.stdin)
+                print(
+                    "READABLE "
+                    + envelope["candidate_response"]
+                    + " | "
+                    + envelope["script_output"]
+                    + " | "
+                    + envelope["job"]["id"]
+                )
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        ok, output = _run_output_validator(
+            {
+                "id": "job-123",
+                "output_validator_script": "validator.py",
+            },
+            candidate_response='{"send_today":[]}',
+            script_output='{"records":[]}',
+            session_id="cron_job-123_20260810_081500",
+        )
+
+        assert ok is True
+        assert output == 'READABLE {"send_today":[]} | {"records":[]} | job-123'
+
+    def test_validator_failure_never_returns_candidate(self, cron_env):
+        from cron.scheduler import _run_output_validator
+
+        validator = cron_env / "scripts" / "validator.py"
+        validator.write_text(
+            "import sys\nprint('bad evidence', file=sys.stderr)\nraise SystemExit(7)\n",
+            encoding="utf-8",
+        )
+        candidate = '{"send_today":[{"source_id":"private-id"}]}'
+
+        ok, output = _run_output_validator(
+            {"id": "job-123", "output_validator_script": "validator.py"},
+            candidate_response=candidate,
+            script_output='{"records":[]}',
+            session_id="cron_job-123_20260810_081500",
+        )
+
+        assert ok is False
+        assert "code 7" in output
+        assert "bad evidence" in output
+        assert candidate not in output
+
+    def test_run_job_returns_validated_report_not_raw_plan(self, cron_env):
+        from cron.scheduler import run_job
+
+        collector = cron_env / "scripts" / "collector.py"
+        collector.write_text('print(\'{"records":[{"id":"crm:1"}]}\')\n', encoding="utf-8")
+        validator = cron_env / "scripts" / "validator.py"
+        validator.write_text(
+            textwrap.dedent(
+                """\
+                import json, sys
+                envelope = json.load(sys.stdin)
+                assert envelope["candidate_response"].startswith("{")
+                assert "crm:1" in envelope["script_output"]
+                print("## SEND TODAY\\n\\n1. Source-backed readable action")
+                """
+            ),
+            encoding="utf-8",
+        )
+        job = {
+            "id": "validator-job",
+            "name": "validator test",
+            "prompt": "Return JSON",
+            "script": "collector.py",
+            "output_validator_script": "validator.py",
+        }
+        raw_plan = '{"send_today":[{"source_id":"crm:1"}]}'
+        runtime = {
+            "api_key": "test-key",
+            "base_url": "https://example.invalid/v1",
+            "provider": "openrouter",
+            "api_mode": "chat_completions",
+        }
+
+        with patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch("hermes_state.SessionDB"), \
+             patch(
+                 "hermes_cli.runtime_provider.resolve_runtime_provider",
+                 return_value=runtime,
+             ), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {
+                "final_response": raw_plan,
+                "completed": True,
+                "failed": False,
+            }
+            mock_agent_cls.return_value = mock_agent
+
+            success, output, final_response, error = run_job(job)
+
+        assert success is True
+        assert error is None
+        assert final_response == "## SEND TODAY\n\n1. Source-backed readable action"
+        assert raw_plan not in final_response
+        assert "Source-backed readable action" in output
 
 
 class TestBuildJobPromptWithScript:

@@ -1119,6 +1119,26 @@ class ToolRegistry:
         if not entry:
             return tool_error(f"Unknown tool: {name}")
         try:
+            # Enforce recipient-visible/external action permits at the shared
+            # dispatch boundary. Provider-specific wrappers (for example gws-*)
+            # apply the same check at their process boundary as defense in
+            # depth. The gate tool itself is classified as non-risky, so it can
+            # mint the exact one-shot permit required by the subsequent call.
+            from tools.recipient_action_gate import enforce_tool_dispatch
+
+            blocked = enforce_tool_dispatch(
+                name,
+                args,
+                session_id=str(kwargs.get("session_id") or ""),
+                user_task=str(kwargs.get("user_task") or ""),
+            )
+            if blocked:
+                return tool_error(
+                    blocked,
+                    blocked=True,
+                    error_type="recipient_action_gate",
+                    tool=name,
+                )
             if entry.is_async:
                 from model_tools import _run_async
                 result = _run_async(entry.handler(args, **kwargs))

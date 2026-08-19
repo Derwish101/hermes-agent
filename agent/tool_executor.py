@@ -2052,6 +2052,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                         tool_call_id=tool_call.id,
                         session_id=agent.session_id or "",
                         turn_id=getattr(agent, "_current_turn_id", "") or "",
+                        user_task=getattr(agent, "_current_user_task", "") or "",
                         api_request_id=getattr(agent, "_current_api_request_id", "")
                         or "",
                         enabled_tools=(
@@ -2131,6 +2132,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                         tool_call_id=tool_call.id,
                         session_id=agent.session_id or "",
                         turn_id=getattr(agent, "_current_turn_id", "") or "",
+                        user_task=getattr(agent, "_current_user_task", "") or "",
                         api_request_id=getattr(agent, "_current_api_request_id", "")
                         or "",
                         enabled_tools=(

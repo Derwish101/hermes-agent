@@ -132,6 +132,32 @@ def test_discord_toolsets_do_not_leak_to_other_platforms():
     assert "discord_admin" not in enabled
 
 
+def test_recipient_action_gate_is_in_telegram_core_surface():
+    """A provider boundary may never require a hidden permit issuer."""
+    from toolsets import TOOLSETS
+
+    assert "recipient_action_gate" in TOOLSETS["hermes-telegram"]["tools"]
+
+
+def test_recipient_action_gate_survives_platform_toolset_resolution():
+    """The Telegram runtime expands composites to individual toolset names."""
+    from model_tools import _clear_tool_defs_cache, get_tool_definitions
+
+    for config in (
+        {},
+        {"platform_toolsets": {"telegram": ["terminal", "file", "web"]}},
+    ):
+        enabled = _get_platform_tools(config, "telegram")
+        assert "security" in enabled
+        _clear_tool_defs_cache()
+        tools = get_tool_definitions(
+            enabled_toolsets=sorted(enabled),
+            quiet_mode=True,
+        )
+        names = {tool["function"]["name"] for tool in tools}
+        assert "recipient_action_gate" in names
+
+
 
 
 
