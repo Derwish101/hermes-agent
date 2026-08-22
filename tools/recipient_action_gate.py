@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import threading
@@ -68,6 +69,8 @@ _NO_AGENT_RISK_PATTERNS = (
     re.compile(r"\bgit\s+push\b", re.I),
     re.compile(r"\b(?:npx\s+)?vercel\b.{0,80}(?:\bdeploy\b|--prod\b)", re.I | re.S),
 )
+_NO_AGENT_RUN_ENV = "HERMES_ACTION_GATE_NO_AGENT_RUN_ID"
+_NO_AGENT_RUN_DEFAULT_TTL_SECONDS = 900
 
 
 def _home() -> Path:
@@ -160,6 +163,38 @@ def _connect() -> sqlite3.Connection:
         )"""
     )
     con.execute("CREATE INDEX IF NOT EXISTS idx_permits_action ON permits(action_hash, consumed_at, expires_at)")
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS no_agent_run_capabilities (
+        run_id TEXT PRIMARY KEY,
+        script_sha256 TEXT NOT NULL,
+        script_path TEXT NOT NULL,
+        job_id TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        remaining_writes INTEGER NOT NULL,
+        consumed_at REAL,
+        allowlist_json TEXT NOT NULL
+        )"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS no_agent_run_writes (
+        write_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        wrapper_name TEXT NOT NULL,
+        action_hash TEXT NOT NULL,
+        argv_json TEXT NOT NULL,
+        rule_json TEXT NOT NULL,
+        created_at REAL NOT NULL
+        )"""
+    )
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_no_agent_run_capabilities_expiry "
+        "ON no_agent_run_capabilities(expires_at, consumed_at)"
+    )
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_no_agent_run_writes_run "
+        "ON no_agent_run_writes(run_id, created_at)"
+    )
     con.commit()
     return con
 
@@ -204,6 +239,494 @@ def _audit(event: str, **fields: Any) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         path.chmod(0o600)
+
+
+def script_sha256(script_path: Path) -> str:
+    return hashlib.sha256(script_path.read_bytes()).hexdigest()
+
+
+def _normalize_no_agent_write_rule(rule: Any) -> dict[str, Any] | None:
+    if not isinstance(rule, Mapping):
+        return None
+    wrapper_name = str(rule.get("wrapper_name") or "").strip()
+    if not wrapper_name:
+        return None
+    argv_prefix = [str(item).strip() for item in (rule.get("argv_prefix") or []) if str(item).strip()]
+    required_flags: dict[str, str] = {}
+    raw_required = rule.get("required_flags") or {}
+    if isinstance(raw_required, Mapping):
+        for key, value in raw_required.items():
+            required_flags[str(key)] = str(value)
+    drive_parent_id = str(rule.get("drive_parent_id") or "").strip()
+    drive_folder_name = str(rule.get("drive_folder_name") or "").strip()
+    upload_root = str(rule.get("upload_root") or "").strip()
+    mime_types = [str(item).strip() for item in (rule.get("mime_types") or []) if str(item).strip()]
+    filename_regex = str(rule.get("filename_regex") or "").strip()
+    allowed_flags = [str(item).strip() for item in (rule.get("allowed_flags") or []) if str(item).strip()]
+    is_drive_files_create = argv_prefix == ["drive", "files", "create"]
+    if drive_parent_id and not is_drive_files_create and "--parent" not in required_flags:
+        required_flags["--parent"] = drive_parent_id
+    if drive_folder_name and "--folder" not in required_flags:
+        required_flags["--folder"] = drive_folder_name
+    if upload_root and not is_drive_files_create and "--upload-root" not in required_flags:
+        required_flags["--upload-root"] = upload_root
+    if mime_types and not is_drive_files_create and "--mime-type" not in required_flags:
+        required_flags["--mime-type"] = mime_types[0]
+    if is_drive_files_create and not allowed_flags:
+        allowed_flags = ["--json", "--upload", "--upload-content-type", "--format"]
+    try:
+        max_writes = int(rule.get("max_writes_per_run") or 1)
+    except (TypeError, ValueError):
+        max_writes = 1
+    try:
+        max_upload_bytes = int(rule.get("max_upload_bytes") or rule.get("max_bytes") or 0)
+    except (TypeError, ValueError):
+        max_upload_bytes = 0
+    return {
+        "wrapper_name": wrapper_name,
+        "argv_prefix": argv_prefix,
+        "required_flags": required_flags,
+        "drive_parent_id": drive_parent_id,
+        "drive_folder_name": drive_folder_name,
+        "upload_root": upload_root,
+        "mime_types": mime_types,
+        "filename_regex": filename_regex,
+        "allowed_flags": allowed_flags,
+        "max_writes_per_run": max(1, max_writes),
+        "max_upload_bytes": max_upload_bytes,
+    }
+
+
+def _normalize_no_agent_script_entry(raw_entry: Any, policy: Mapping[str, Any]) -> dict[str, Any] | None:
+    if isinstance(raw_entry, str):
+        sha256 = raw_entry.strip().lower()
+        if not sha256:
+            return None
+        try:
+            ttl = int(policy.get("permit_ttl_seconds") or _NO_AGENT_RUN_DEFAULT_TTL_SECONDS)
+        except (TypeError, ValueError):
+            ttl = _NO_AGENT_RUN_DEFAULT_TTL_SECONDS
+        return {"sha256": sha256, "label": "", "run_capability_ttl_seconds": ttl, "gws_writes": [], "required_files_sha256": []}
+    if not isinstance(raw_entry, Mapping):
+        return None
+    sha256 = str(raw_entry.get("sha256") or raw_entry.get("script_sha256") or "").strip().lower()
+    if not sha256:
+        return None
+    try:
+        ttl = int(
+            raw_entry.get("run_capability_ttl_seconds")
+            or raw_entry.get("ttl_seconds")
+            or policy.get("permit_ttl_seconds")
+            or _NO_AGENT_RUN_DEFAULT_TTL_SECONDS
+        )
+    except (TypeError, ValueError):
+        ttl = _NO_AGENT_RUN_DEFAULT_TTL_SECONDS
+    try:
+        ttl = max(30, min(ttl, int(policy.get("max_permit_ttl_seconds") or _NO_AGENT_RUN_DEFAULT_TTL_SECONDS)))
+    except (TypeError, ValueError):
+        ttl = max(30, min(ttl, _NO_AGENT_RUN_DEFAULT_TTL_SECONDS))
+    gws_writes = raw_entry.get("gws_writes") or raw_entry.get("writes") or []
+    normalized_writes = []
+    if isinstance(gws_writes, Sequence) and not isinstance(gws_writes, (str, bytes, bytearray)):
+        for item in gws_writes:
+            normalized = _normalize_no_agent_write_rule(item)
+            if normalized:
+                normalized_writes.append(normalized)
+    required_files = raw_entry.get("required_files_sha256") or raw_entry.get("required_files") or []
+    normalized_required_files = []
+    if isinstance(required_files, Sequence) and not isinstance(required_files, (str, bytes, bytearray)):
+        for item in required_files:
+            if not isinstance(item, Mapping):
+                continue
+            dep_path = str(item.get("path") or item.get("file") or "").strip()
+            dep_sha = str(item.get("sha256") or item.get("hash") or "").strip().lower()
+            if dep_path and dep_sha:
+                normalized_required_files.append({"path": dep_path, "sha256": dep_sha})
+    try:
+        max_writes = int(raw_entry.get("max_writes_per_run") or 0)
+    except (TypeError, ValueError):
+        max_writes = 0
+    if max_writes <= 0:
+        max_writes = sum(item["max_writes_per_run"] for item in normalized_writes) or 1
+    return {
+        "sha256": sha256,
+        "label": str(raw_entry.get("label") or raw_entry.get("name") or "").strip(),
+        "run_capability_ttl_seconds": ttl,
+        "max_writes_per_run": max_writes,
+        "gws_writes": normalized_writes,
+        "required_files_sha256": normalized_required_files,
+    }
+
+
+def _no_agent_script_allowlist(policy: Mapping[str, Any]) -> list[dict[str, Any]]:
+    entries = policy.get("no_agent_script_allowlist_sha256") or []
+    if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes, bytearray)):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for raw_entry in entries:
+        entry = _normalize_no_agent_script_entry(raw_entry, policy)
+        if entry:
+            normalized.append(entry)
+    return normalized
+
+
+def _find_no_agent_script_allowlist_entry(script_sha256_hex: str, policy: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    policy = policy or _load_policy()
+    target = script_sha256_hex.strip().lower()
+    for entry in _no_agent_script_allowlist(policy):
+        if entry.get("sha256") == target:
+            return entry
+    return None
+
+
+def _parse_argv(argv: Sequence[str]) -> tuple[dict[str, str], list[str]]:
+    flags: dict[str, str] = {}
+    positionals: list[str] = []
+    index = 0
+    while index < len(argv):
+        token = str(argv[index])
+        if token.startswith("--"):
+            if "=" in token:
+                key, value = token.split("=", 1)
+                flags[key] = value
+                index += 1
+                continue
+            next_value = argv[index + 1] if index + 1 < len(argv) else ""
+            if next_value and not str(next_value).startswith("--"):
+                flags[token] = str(next_value)
+                index += 2
+                continue
+            flags[token] = "true"
+            index += 1
+            continue
+        positionals.append(token)
+        index += 1
+    return flags, positionals
+
+
+def _path_within_root(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except Exception:
+        return False
+
+
+def _match_no_agent_write_rule(argv: Sequence[str], rule: Mapping[str, Any]) -> str | None:
+    argv_list = [str(item) for item in argv]
+    prefix = [str(item) for item in (rule.get("argv_prefix") or []) if str(item)]
+    if prefix and argv_list[: len(prefix)] != prefix:
+        return "command shape does not match the reviewed argv prefix"
+    suffix = argv_list[len(prefix) :]
+    flags, positionals = _parse_argv(suffix)
+    wrapper_flags = rule.get("required_flags") or {}
+    if not isinstance(wrapper_flags, Mapping):
+        return "command policy is malformed"
+    for flag, expected in wrapper_flags.items():
+        actual = flags.get(str(flag))
+        if actual is None:
+            return f"missing required flag {flag}"
+        if str(actual) != str(expected):
+            return f"flag {flag} does not match the reviewed value"
+
+    allowed_flags = {str(item) for item in rule.get("allowed_flags") or [] if str(item)}
+    seen_flags: list[str] = []
+    for token in suffix:
+        token = str(token)
+        if token.startswith("--"):
+            seen_flags.append(token.split("=", 1)[0])
+    if len(seen_flags) != len(set(seen_flags)):
+        return "duplicate command flags are not allowed"
+    if allowed_flags:
+        unexpected = set(seen_flags) - allowed_flags
+        if unexpected:
+            return f"unexpected command flag is not allowed: {sorted(unexpected)[0]}"
+
+    mime_types = [str(item) for item in rule.get("mime_types") or [] if str(item)]
+    upload_root = str(rule.get("upload_root") or "").strip()
+    source: Path | None = None
+
+    if prefix == ["drive", "files", "create"]:
+        if positionals:
+            return "unexpected positional arguments are not allowed"
+        expected_flags = {"--json", "--upload", "--upload-content-type", "--format"}
+        if set(flags) != expected_flags:
+            return "Drive create command must contain exactly the reviewed flags"
+        if flags.get("--format") != "json":
+            return "Drive create output format must be json"
+        try:
+            metadata = json.loads(flags.get("--json", ""))
+        except (TypeError, json.JSONDecodeError):
+            return "Drive create metadata is not valid JSON"
+        if not isinstance(metadata, Mapping):
+            return "Drive create metadata must be an object"
+        if set(metadata) != {"name", "parents", "mimeType"}:
+            return "Drive create metadata contains unreviewed fields"
+        parent_id = str(rule.get("drive_parent_id") or "").strip()
+        if parent_id and metadata.get("parents") != [parent_id]:
+            return "Drive parent does not match the reviewed destination"
+        source = Path(flags.get("--upload", "")).expanduser()
+        if metadata.get("name") != source.name:
+            return "Drive file name must match the reviewed upload basename"
+        filename_regex = str(rule.get("filename_regex") or "").strip()
+        if filename_regex:
+            try:
+                if re.fullmatch(filename_regex, source.name) is None:
+                    return "Drive file name does not match the reviewed pattern"
+            except re.error:
+                return "command policy filename pattern is malformed"
+        metadata_mime = str(metadata.get("mimeType") or "")
+        upload_mime = str(flags.get("--upload-content-type") or "")
+        if mime_types and (metadata_mime not in mime_types or upload_mime not in mime_types):
+            return "mime type is not allowed by policy"
+    else:
+        if mime_types:
+            mime_value = flags.get("--mime-type")
+            if mime_value not in mime_types:
+                return "mime type is not allowed by policy"
+        if upload_root:
+            if not positionals:
+                return "missing upload source path"
+            source = Path(positionals[0]).expanduser()
+
+    if upload_root:
+        if source is None or not str(source):
+            return "missing upload source path"
+        if source.is_symlink():
+            return "upload source path must be a regular file"
+        if not source.is_file():
+            return f"upload source path is not a regular file: {source}"
+        if not _path_within_root(source, Path(upload_root)):
+            return "upload source path is outside the reviewed upload root"
+        max_upload_bytes = int(rule.get("max_upload_bytes") or 0)
+        if max_upload_bytes > 0 and source.stat().st_size > max_upload_bytes:
+            return "upload source file exceeds the reviewed byte limit"
+    return None
+
+
+def _validate_no_agent_required_files(
+    entry: Mapping[str, Any],
+) -> tuple[list[dict[str, str]], str | None]:
+    required_files = entry.get("required_files_sha256") or []
+    if not isinstance(required_files, Sequence) or isinstance(required_files, (str, bytes, bytearray)):
+        return [], "required dependency file policy is malformed"
+    normalized: list[dict[str, str]] = []
+    for raw_required in required_files:
+        if not isinstance(raw_required, Mapping):
+            return [], "required dependency file policy is malformed"
+        required_path = str(raw_required.get("path") or raw_required.get("file") or "").strip()
+        required_sha = str(raw_required.get("sha256") or raw_required.get("hash") or "").strip().lower()
+        if not required_path or not re.fullmatch(r"[0-9a-f]{64}", required_sha):
+            return [], "required dependency file policy is malformed"
+        dep_path = Path(required_path).expanduser()
+        if not dep_path.is_absolute():
+            return [], f"dependency path must be absolute ({required_path})"
+        if dep_path.is_symlink():
+            return [], f"dependency path is not a regular file ({required_path})"
+        try:
+            resolved = dep_path.resolve(strict=True)
+        except OSError:
+            return [], f"dependency path could not be inspected ({required_path})"
+        if not resolved.is_file():
+            return [], f"dependency path is not a regular file ({resolved})"
+        if script_sha256(resolved) != required_sha:
+            return [], f"dependency hash mismatch for {resolved.name}"
+        normalized.append({"path": str(resolved), "sha256": required_sha})
+    return normalized, None
+
+
+def _mint_no_agent_run_capability(script_path: Path, *, job_id: str = "", policy: Mapping[str, Any] | None = None) -> tuple[dict[str, str], bool, str | None]:
+    policy = policy or _load_policy()
+    if script_path.is_symlink() or not script_path.is_file():
+        return {}, False, "no_agent script blocked: script path is not a regular file"
+    try:
+        raw = script_path.read_bytes()
+    except OSError as exc:
+        return {}, False, f"no_agent script blocked: script could not be inspected ({type(exc).__name__})"
+    digest = hashlib.sha256(raw).hexdigest()
+    entry = _find_no_agent_script_allowlist_entry(digest, policy)
+    if entry is None:
+        return {}, False, None
+    normalized_required_files, dependency_error = _validate_no_agent_required_files(entry)
+    if dependency_error:
+        return {}, True, f"no_agent script blocked: {dependency_error}"
+    rules = entry.get("gws_writes") or []
+    if not rules:
+        if script_has_recipient_write_risk(script_path):
+            return {}, True, (
+                "no_agent script blocked: reviewed allowlist entry needs explicit write rules "
+                "for a script that contains external-write code"
+            )
+        return {}, True, None
+    if not isinstance(rules, Sequence):
+        return {}, True, "no_agent script blocked: reviewed allowlist entry is malformed"
+    normalized_rules: list[dict[str, Any]] = []
+    for rule in rules:
+        normalized = _normalize_no_agent_write_rule(rule)
+        if not normalized:
+            return {}, True, "no_agent script blocked: reviewed write policy is malformed"
+        normalized_rules.append(normalized)
+    write_budget = min(
+        int(entry.get("max_writes_per_run") or 1),
+        sum(rule["max_writes_per_run"] for rule in normalized_rules),
+    )
+    run_id = secrets.token_hex(32)
+    ttl = int(entry.get("run_capability_ttl_seconds") or _NO_AGENT_RUN_DEFAULT_TTL_SECONDS)
+    ttl = max(30, min(ttl, int(policy.get("max_permit_ttl_seconds") or _NO_AGENT_RUN_DEFAULT_TTL_SECONDS)))
+    now = time.time()
+    entry = dict(entry)
+    entry["required_files_sha256"] = normalized_required_files
+    allowlist_json = json.dumps(_canonical(entry), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    with _LOCK:
+        con = _connect()
+        try:
+            con.execute(
+                """INSERT INTO no_agent_run_capabilities
+                (run_id, script_sha256, script_path, job_id, created_at, expires_at,
+                 remaining_writes, consumed_at, allowlist_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)""",
+                (
+                    run_id,
+                    digest,
+                    str(script_path),
+                    job_id,
+                    now,
+                    now + ttl,
+                    write_budget,
+                    allowlist_json,
+                ),
+            )
+            con.commit()
+        finally:
+            con.close()
+    _audit(
+        "no_agent_run_minted",
+        run_id_hash=hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:16],
+        script_sha256=digest[:16],
+        script_path=str(script_path),
+        job_id=job_id,
+        remaining_writes=write_budget,
+        expires_at=now + ttl,
+    )
+    return {_NO_AGENT_RUN_ENV: run_id}, True, None
+
+
+def prepare_no_agent_script_run(script_path: Path, *, job_id: str = "") -> tuple[dict[str, str], bool, str | None]:
+    env_overlay, allowlisted, reason = _mint_no_agent_run_capability(script_path, job_id=job_id)
+    if reason:
+        return {}, False, reason
+    return env_overlay, allowlisted, None
+
+
+def _consume_no_agent_run_write(run_id: str, wrapper_name: str, argv: Sequence[str]) -> str | None:
+    run_id = str(run_id or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", run_id):
+        return "no_agent run capability is missing or malformed"
+    now = time.time()
+    action_digest = action_hash(wrapper_name, {"argv": list(argv), "run_id": run_id[:8]})
+    with _LOCK:
+        con = _connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                """SELECT script_sha256, script_path, job_id, created_at, expires_at,
+                          remaining_writes, allowlist_json
+                   FROM no_agent_run_capabilities WHERE run_id=?""",
+                (run_id,),
+            ).fetchone()
+            if not row:
+                con.rollback()
+                return "no_agent run capability is missing or expired"
+            script_sha256_hex, script_path, job_id, created_at, expires_at, remaining_writes, allowlist_json = row
+            if float(expires_at) < now or int(remaining_writes) <= 0:
+                con.rollback()
+                return "no_agent run capability is missing or expired"
+            try:
+                allowlist_entry = json.loads(allowlist_json)
+            except Exception:
+                con.rollback()
+                return "no_agent run capability policy is malformed"
+            if not isinstance(allowlist_entry, Mapping):
+                con.rollback()
+                return "no_agent run capability policy is malformed"
+            script_file = Path(str(script_path)).expanduser()
+            if script_file.is_symlink() or not script_file.is_file():
+                con.rollback()
+                return "no_agent run capability script is no longer a regular file"
+            if script_sha256(script_file) != str(script_sha256_hex):
+                con.rollback()
+                return "no_agent run capability script hash changed after minting"
+            _, dependency_error = _validate_no_agent_required_files(allowlist_entry)
+            if dependency_error:
+                con.rollback()
+                return f"no_agent run capability dependency validation failed: {dependency_error}"
+            rules = allowlist_entry.get("gws_writes")
+            if not isinstance(rules, Sequence):
+                con.rollback()
+                return "no_agent run capability policy is malformed"
+            matched_rule = None
+            reason = None
+            for rule in rules:
+                normalized = _normalize_no_agent_write_rule(rule)
+                if not normalized:
+                    continue
+                if normalized["wrapper_name"] != wrapper_name:
+                    continue
+                reason = _match_no_agent_write_rule(argv, normalized)
+                if reason is None:
+                    matched_rule = normalized
+                    break
+            if matched_rule is None:
+                con.rollback()
+                return reason or "no_agent run capability does not allow this wrapper command"
+            matched_rule_json = json.dumps(
+                _canonical(matched_rule),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            rule_writes = con.execute(
+                "SELECT COUNT(*) FROM no_agent_run_writes WHERE run_id=? AND rule_json=?",
+                (run_id, matched_rule_json),
+            ).fetchone()[0]
+            if int(rule_writes) >= int(matched_rule.get("max_writes_per_run") or 1):
+                con.rollback()
+                return "no_agent run capability write rule limit is exhausted"
+            consumed = con.execute(
+                "UPDATE no_agent_run_capabilities SET remaining_writes = remaining_writes - 1, "
+                "consumed_at = CASE WHEN remaining_writes <= 1 THEN ? ELSE consumed_at END "
+                "WHERE run_id=? AND remaining_writes > 0 AND expires_at >= ?",
+                (now, run_id, now),
+            ).rowcount
+            if consumed != 1:
+                con.rollback()
+                return "no_agent run capability is missing or expired"
+            con.execute(
+                """INSERT INTO no_agent_run_writes
+                (run_id, wrapper_name, action_hash, argv_json, rule_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    run_id,
+                    wrapper_name,
+                    action_digest,
+                    json.dumps(list(argv), ensure_ascii=False),
+                    matched_rule_json,
+                    now,
+                ),
+            )
+            con.commit()
+        finally:
+            con.close()
+    _audit(
+        "no_agent_run_write_consumed",
+        run_id_hash=hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:16],
+        wrapper=wrapper_name,
+        script_sha256=script_sha256_hex[:16],
+        script_path=script_path,
+        job_id=job_id,
+        remaining_writes=max(0, int(remaining_writes) - 1),
+    )
+    return None
 
 
 def _flatten_strings(value: Any) -> Iterable[str]:
@@ -540,7 +1063,7 @@ def gws_is_write(argv: Sequence[str]) -> bool:
     patterns = (
         r"\bcalendar\s+events\s+(?:insert|update|patch|delete|move|import|quickadd)\b",
         r"\bgmail\s+users\s+(?:messages\s+send|drafts\s+send)\b",
-        r"\bdrive\s+(?:files|permissions)\s+(?:create|update|delete|copy)\b",
+        r"\bdrive\s+(?:upload|create-folder|files\s+(?:create|update|delete|copy)|permissions\s+(?:create|update|delete|copy))\b",
         r"\bpeople\s+people\s+(?:createcontact|updatecontact|deletecontact)\b",
         r"\b(?:docs|sheets)\b.*\b(?:create|update|batchupdate|append|clear|delete)\b",
     )
@@ -550,6 +1073,10 @@ def gws_is_write(argv: Sequence[str]) -> bool:
 def enforce_gws_wrapper(wrapper_name: str, argv: Sequence[str]) -> str | None:
     if not gws_is_write(argv) or gate_mode() == "off":
         return None
+    run_id = os.getenv(_NO_AGENT_RUN_ENV, "").strip()
+    if run_id:
+        reason = _consume_no_agent_run_write(run_id, wrapper_name, argv)
+        return reason
     target_args = {"argv": list(argv)}
     digest = action_hash(wrapper_name, target_args)
     if _permit_matches(digest):

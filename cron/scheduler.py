@@ -3483,6 +3483,7 @@ def _run_job_script(
     script_path: str,
     workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None,
+    extra_env: Optional[dict[str, str]] = None,
 ) -> tuple[bool, str]:
     """Execute a cron job's data-collection script and capture its output.
 
@@ -3612,6 +3613,8 @@ def _run_job_script(
                 "errors": "replace",
             }
         env = build_subprocess_env()
+        if extra_env:
+            env.update(extra_env)
         env.update(env_overlay)
         # Use the job's workdir as the subprocess cwd when configured,
         # otherwise default to the scripts-dir parent (back-compat).
@@ -3778,6 +3781,7 @@ def _run_job_script_with_claim_heartbeat(
     script_path: str,
     workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None,
+    extra_env: Optional[dict[str, str]] = None,
 ) -> tuple[bool, str]:
     """Run a cron script while keeping its owned one-shot claim fresh.
 
@@ -3799,7 +3803,12 @@ def _run_job_script_with_claim_heartbeat(
         and schedule.get("kind") == "once"
         and owner
     ):
-        return _run_job_script(script_path, workdir=workdir, cancel_event=cancel_event)
+        return _run_job_script(
+            script_path,
+            workdir=workdir,
+            cancel_event=cancel_event,
+            extra_env=extra_env,
+        )
 
     job_id = str(job.get("id") or "")
     stop = threading.Event()
@@ -3830,10 +3839,20 @@ def _run_job_script_with_claim_heartbeat(
             job_id,
             exc_info=True,
         )
-        return _run_job_script(script_path, workdir=workdir, cancel_event=cancel_event)
+        return _run_job_script(
+            script_path,
+            workdir=workdir,
+            cancel_event=cancel_event,
+            extra_env=extra_env,
+        )
 
     try:
-        return _run_job_script(script_path, workdir=workdir, cancel_event=cancel_event)
+        return _run_job_script(
+            script_path,
+            workdir=workdir,
+            cancel_event=cancel_event,
+            extra_env=extra_env,
+        )
     finally:
         stop.set()
         # Event.wait() wakes immediately.  Keep completion bounded if the
@@ -4768,13 +4787,18 @@ def run_job(
             _job_workdir = None
 
         gate_error = None
+        env_overlay: dict[str, str] = {}
         try:
-            from tools.recipient_action_gate import guard_no_agent_script
+            from tools.recipient_action_gate import prepare_no_agent_script_run, guard_no_agent_script
 
             gate_script_path = Path(script_path).expanduser()
             if not gate_script_path.is_absolute():
                 gate_script_path = _get_hermes_home() / "scripts" / gate_script_path
-            gate_error = guard_no_agent_script(gate_script_path.resolve())
+            env_overlay, allowlisted, gate_error = prepare_no_agent_script_run(
+                gate_script_path.resolve(), job_id=job_id
+            )
+            if not allowlisted and not gate_error:
+                gate_error = guard_no_agent_script(gate_script_path.resolve())
         except Exception as exc:
             # The action gate is a fail-closed security boundary. If its policy
             # cannot be evaluated, no_agent code must not run unchecked.
@@ -4792,6 +4816,7 @@ def run_job(
                     script_path,
                     workdir=_job_workdir,
                     cancel_event=cancel_event,
+                    extra_env=env_overlay,
                 )
         except Exception as exc:
             logger.exception(
