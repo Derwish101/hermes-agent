@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -471,3 +472,351 @@ def test_audit_failure_prevents_permit_consumption_and_dispatch(
     assert isinstance(result, str)
     assert "audit unavailable" in result
     assert called == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["traversal", "symlink", "wrong_folder", "mime", "shape", "size"],
+)
+def test_no_agent_drive_upload_rules_reject_bad_shapes(
+    gate_env: Path, case: str
+) -> None:
+    root = gate_env / "archive"
+    root.mkdir()
+    good = root / "file.txt"
+    good.write_text("hello")
+    big = root / "big.txt"
+    big.write_text("x" * 128)
+    link = root / "link.txt"
+    if not link.exists():
+        link.symlink_to(good)
+    policy = {
+        "mode": "enforce",
+        "permit_ttl_seconds": 300,
+        "require_user_task": True,
+        "no_agent_script_allowlist_sha256": [
+            {
+                "sha256": gate.script_sha256(good),
+                "gws_writes": [
+                    {
+                        "wrapper_name": "gws-private",
+                        "argv_prefix": ["drive", "upload"],
+                        "required_flags": {
+                            "--parent": "folder-1",
+                            "--folder": "Archive",
+                            "--upload-root": str(root),
+                            "--mime-type": "text/plain",
+                        },
+                        "upload_root": str(root),
+                        "mime_types": ["text/plain"],
+                        "max_upload_bytes": 32,
+                        "max_writes_per_run": 1,
+                    }
+                ],
+            }
+        ],
+    }
+    (gate_env / "policy.json").write_text(json.dumps(policy))
+    rule = gate._no_agent_script_allowlist(policy)[0]["gws_writes"][0]
+    escape = gate_env / "escape.txt"
+    escape.write_text("outside")
+    if case == "traversal":
+        argv = [
+            "drive",
+            "upload",
+            str(escape),
+            "--parent",
+            "folder-1",
+            "--folder",
+            "Archive",
+            "--upload-root",
+            str(root),
+            "--mime-type",
+            "text/plain",
+        ]
+        expected_snippet = "outside the reviewed upload root"
+    elif case == "symlink":
+        argv = [
+            "drive",
+            "upload",
+            str(link),
+            "--parent",
+            "folder-1",
+            "--folder",
+            "Archive",
+            "--upload-root",
+            str(root),
+            "--mime-type",
+            "text/plain",
+        ]
+        expected_snippet = "regular file"
+    elif case == "wrong_folder":
+        argv = [
+            "drive",
+            "upload",
+            str(good),
+            "--parent",
+            "folder-2",
+            "--folder",
+            "Archive",
+            "--upload-root",
+            str(root),
+            "--mime-type",
+            "text/plain",
+        ]
+        expected_snippet = "reviewed value"
+    elif case == "mime":
+        argv = [
+            "drive",
+            "upload",
+            str(good),
+            "--parent",
+            "folder-1",
+            "--folder",
+            "Archive",
+            "--upload-root",
+            str(root),
+            "--mime-type",
+            "application/pdf",
+        ]
+        expected_snippet = "reviewed value"
+    elif case == "shape":
+        argv = [
+            "drive",
+            "files",
+            "create",
+            str(good),
+            "--parent",
+            "folder-1",
+            "--folder",
+            "Archive",
+            "--upload-root",
+            str(root),
+            "--mime-type",
+            "text/plain",
+        ]
+        expected_snippet = "command shape"
+    else:
+        argv = [
+            "drive",
+            "upload",
+            str(big),
+            "--parent",
+            "folder-1",
+            "--folder",
+            "Archive",
+            "--upload-root",
+            str(root),
+            "--mime-type",
+            "text/plain",
+        ]
+        expected_snippet = "byte limit"
+    reason = gate._match_no_agent_write_rule(argv, rule)
+    assert reason and expected_snippet in reason
+
+
+def test_no_agent_rule_matches_real_gws_drive_create_argv(gate_env: Path) -> None:
+    root = gate_env / "archive"
+    root.mkdir()
+    upload = root / "2026-08-22_01234567-89ab-cdef-0123-456789abcdef.md"
+    upload.write_text("transcript")
+    policy = {
+        "mode": "enforce",
+        "no_agent_script_allowlist_sha256": [
+            {
+                "sha256": "a" * 64,
+                "gws_writes": [
+                    {
+                        "wrapper_name": "gws-private",
+                        "argv_prefix": ["drive", "files", "create"],
+                        "required_flags": {"--format": "json"},
+                        "drive_parent_id": "folder-1",
+                        "upload_root": str(root),
+                        "mime_types": ["text/markdown"],
+                        "filename_regex": r"\d{4}-\d{2}-\d{2}_[0-9a-f-]{36}\.md",
+                        "max_upload_bytes": 1024,
+                        "max_writes_per_run": 1,
+                    }
+                ],
+            }
+        ],
+    }
+    rule = gate._no_agent_script_allowlist(policy)[0]["gws_writes"][0]
+    metadata = {
+        "name": upload.name,
+        "parents": ["folder-1"],
+        "mimeType": "text/markdown",
+    }
+    argv = [
+        "drive",
+        "files",
+        "create",
+        "--json",
+        json.dumps(metadata, separators=(",", ":")),
+        "--upload",
+        str(upload),
+        "--upload-content-type",
+        "text/markdown",
+        "--format",
+        "json",
+    ]
+    assert gate._match_no_agent_write_rule(argv, rule) is None
+
+    mutations = {
+        "parent": [*argv],
+        "name": [*argv],
+        "mime": [*argv],
+        "extra_metadata": [*argv],
+        "unexpected_flag": [*argv, "--supports-all-drives", "true"],
+        "duplicate_flag": [*argv, "--format", "json"],
+    }
+    bad_metadata = dict(metadata)
+    bad_metadata["parents"] = ["folder-2"]
+    mutations["parent"][4] = json.dumps(bad_metadata)
+    bad_metadata = dict(metadata)
+    bad_metadata["name"] = "different.md"
+    mutations["name"][4] = json.dumps(bad_metadata)
+    mutations["mime"][8] = "application/pdf"
+    bad_metadata = dict(metadata)
+    bad_metadata["description"] = "unreviewed"
+    mutations["extra_metadata"][4] = json.dumps(bad_metadata)
+    for bad_argv in mutations.values():
+        assert gate._match_no_agent_write_rule(bad_argv, rule)
+
+
+def test_no_agent_allowlist_requires_dependency_hash_and_mints_run_id(gate_env: Path) -> None:
+    script = gate_env / "vapi_archive.py"
+    script.write_text("print('archive')\n")
+    child = gate_env / "child_archiver.py"
+    child.write_text("print('child')\n")
+    script_hash = gate.script_sha256(script)
+    child_hash = gate.script_sha256(child)
+    policy = {
+        "mode": "enforce",
+        "permit_ttl_seconds": 300,
+        "require_user_task": True,
+        "no_agent_script_allowlist_sha256": [
+            {
+                "sha256": script_hash,
+                "required_files_sha256": [{"path": str(child), "sha256": child_hash}],
+                "gws_writes": [
+                    {
+                        "wrapper_name": "gws-private",
+                        "argv_prefix": ["drive", "upload"],
+                        "required_flags": {
+                            "--parent": "folder-1",
+                            "--folder": "Archive",
+                            "--upload-root": str(gate_env),
+                            "--mime-type": "text/plain",
+                        },
+                        "upload_root": str(gate_env),
+                        "mime_types": ["text/plain"],
+                        "max_upload_bytes": 64,
+                        "max_writes_per_run": 1,
+                    }
+                ],
+            }
+        ],
+    }
+    (gate_env / "policy.json").write_text(json.dumps(policy))
+    env_overlay, allowlisted, reason = gate.prepare_no_agent_script_run(script, job_id="job-1")
+    assert reason is None
+    assert allowlisted is True
+    assert gate._NO_AGENT_RUN_ENV in env_overlay
+    run_id = env_overlay[gate._NO_AGENT_RUN_ENV]
+
+    child.write_text("print('changed')\n")
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setenv(gate._NO_AGENT_RUN_ENV, run_id)
+    try:
+        argv = [
+            "drive",
+            "upload",
+            str(script),
+            "--parent",
+            "folder-1",
+            "--folder",
+            "Archive",
+            "--upload-root",
+            str(gate_env),
+            "--mime-type",
+            "text/plain",
+        ]
+        blocked = gate.enforce_gws_wrapper("gws-private", argv)
+        assert blocked and "dependency validation failed" in blocked
+    finally:
+        monkeypatch.undo()
+
+    env_overlay, allowlisted, reason = gate.prepare_no_agent_script_run(script, job_id="job-2")
+    assert allowlisted is False
+    assert reason and "dependency hash mismatch" in reason
+
+
+def test_no_agent_run_capability_consumes_and_blocks_forged_or_expired_ids(gate_env: Path) -> None:
+    script = gate_env / "vapi_archive.py"
+    script.write_text("print('archive')\n")
+    root = gate_env / "archive"
+    root.mkdir()
+    upload = root / "clip.txt"
+    upload.write_text("hello")
+    policy = {
+        "mode": "enforce",
+        "permit_ttl_seconds": 300,
+        "require_user_task": True,
+        "no_agent_script_allowlist_sha256": [
+            {
+                "sha256": gate.script_sha256(script),
+                "gws_writes": [
+                    {
+                        "wrapper_name": "gws-private",
+                        "argv_prefix": ["drive", "upload"],
+                        "required_flags": {
+                            "--parent": "folder-1",
+                            "--folder": "Archive",
+                            "--upload-root": str(root),
+                            "--mime-type": "text/plain",
+                        },
+                        "upload_root": str(root),
+                        "mime_types": ["text/plain"],
+                        "max_upload_bytes": 64,
+                        "max_writes_per_run": 1,
+                    }
+                ],
+            }
+        ],
+    }
+    (gate_env / "policy.json").write_text(json.dumps(policy))
+    env_overlay, allowlisted, reason = gate.prepare_no_agent_script_run(script, job_id="job-1")
+    assert reason is None and allowlisted and gate._NO_AGENT_RUN_ENV in env_overlay
+    run_id = env_overlay[gate._NO_AGENT_RUN_ENV]
+    argv = [
+        "drive",
+        "upload",
+        str(upload),
+        "--parent",
+        "folder-1",
+        "--folder",
+        "Archive",
+        "--upload-root",
+        str(root),
+        "--mime-type",
+        "text/plain",
+    ]
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setenv(gate._NO_AGENT_RUN_ENV, run_id)
+    try:
+        assert gate.enforce_gws_wrapper("gws-private", argv) is None
+        assert gate.enforce_gws_wrapper("gws-private", argv)
+        monkeypatch.setenv(gate._NO_AGENT_RUN_ENV, "0" * 64)
+        assert gate.enforce_gws_wrapper("gws-private", argv)
+    finally:
+        monkeypatch.undo()
+    with sqlite3.connect(gate_env / "permits.sqlite3") as con:
+        con.execute("UPDATE no_agent_run_capabilities SET expires_at = 0 WHERE run_id = ?", (run_id,))
+        con.commit()
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setenv(gate._NO_AGENT_RUN_ENV, run_id)
+    try:
+        assert gate.enforce_gws_wrapper("gws-private", argv)
+    finally:
+        monkeypatch.undo()
