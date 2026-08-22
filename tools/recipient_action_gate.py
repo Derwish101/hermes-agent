@@ -1012,7 +1012,11 @@ def _terminal_is_risky(args: Mapping[str, Any]) -> bool:
             path = Path(raw).expanduser()
             if not path.is_absolute():
                 path = Path(str(args.get("workdir") or os.getcwd())) / path
-            if script_has_recipient_write_risk(path):
+            try:
+                risky_script = script_has_recipient_write_risk(path)
+            except OSError:
+                return True
+            if risky_script:
                 return True
     return False
 

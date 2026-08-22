@@ -428,6 +428,13 @@ def test_python_test_runner_does_not_scan_test_files_as_executed_scripts(
     assert gate.classify_action("terminal", {"command": command}) is None
 
 
+def test_terminal_missing_script_path_fails_closed(gate_env: Path) -> None:
+    missing = gate_env / "does-not-exist.py"
+    assert gate.classify_action(
+        "terminal", {"command": f"python3 {missing}"}
+    ) == "opaque_external_write"
+
+
 def test_hashlib_sha256_is_not_misread_as_shell_script_carrier(gate_env: Path) -> None:
     command = "python3 -c \"import hashlib; print(hashlib.sha256(b'x').hexdigest())\""
     assert gate.classify_action("terminal", {"command": command}) is None
