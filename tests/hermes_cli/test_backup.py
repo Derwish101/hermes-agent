@@ -146,6 +146,19 @@ class TestShouldExclude:
         # The live DB is still backed up.
         assert not _should_exclude(Path("state.db"))
 
+    def test_excludes_browser_profile_spellings(self):
+        """Every live Chromium profile root is regenerable and unsafe to copy
+        while its SQLite stores are locked."""
+        from hermes_cli.backup import _should_exclude
+
+        for dirname in (
+            "browser-profiles",
+            "browser_profiles",
+            "chrome-debug",
+            "browser-harness-profile",
+        ):
+            assert _should_exclude(Path(dirname) / "Default" / "History")
+
     def test_excludes_sqlite_sidecars(self):
         """SQLite WAL/SHM/journal sidecars must not ship alongside the
         safe-copied .db — pairing a fresh snapshot with stale sidecar state
