@@ -7,11 +7,13 @@ or plugin hooks cannot silently bypass it.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import re
 import secrets
+import shlex
 import sqlite3
 import sys
 import threading
@@ -838,6 +840,129 @@ def _looks_like_gws_wrapper(command: str) -> bool:
     return bool(re.search(r"(?:^|[\s\"'])(?:[^\s\"']*/)?gws-(?:upvance|private|work|info-upvance)(?:[\s\"']|$)", command))
 
 
+_HTTP_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _ast_call_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = _ast_call_name(node.value)
+        return f"{prefix}.{node.attr}" if prefix else node.attr
+    if isinstance(node, ast.Call):
+        prefix = _ast_call_name(node.func)
+        return f"{prefix}()" if prefix else ""
+    return ""
+
+
+def _ast_string(node: ast.AST | None) -> str:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+
+
+def _python_source_has_recipient_write_risk(text: str) -> bool:
+    """Detect straightforward Python network/mail writes without matching comments or strings."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return any(pattern.search(text) for pattern in _NO_AGENT_RISK_PATTERNS)
+
+    network_vars: set[str] = set()
+    for candidate in ast.walk(tree):
+        if isinstance(candidate, ast.Assign):
+            if any(isinstance(target, ast.Name) and target.id.casefold() == "sendupdates" for target in candidate.targets):
+                return True
+        if isinstance(candidate, ast.Dict):
+            keys = {_ast_string(key).casefold() for key in candidate.keys if key is not None}
+            if "sendupdates" in keys or ("attendees" in keys and any(key in keys for key in {"calendar", "event"})):
+                return True
+        if not isinstance(candidate, (ast.Assign, ast.AnnAssign)):
+            continue
+        value = candidate.value
+        if value is None:
+            continue
+        value_name = _ast_call_name(value.func) if isinstance(value, ast.Call) else _ast_call_name(value)
+        if not any(marker in value_name.casefold() for marker in ("requests", "httpx", "session", "client")):
+            continue
+        targets = candidate.targets if isinstance(candidate, ast.Assign) else [candidate.target]
+        network_vars.update(target.id for target in targets if isinstance(target, ast.Name))
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _ast_call_name(node.func)
+        low_name = name.casefold()
+        leaf = low_name.rsplit(".", 1)[-1]
+        networkish = any(
+            marker in low_name
+            for marker in ("requests", "httpx", "session", "client", "urllib", "urlopen")
+        ) or low_name.split(".", 1)[0] in network_vars
+        if leaf in {"post", "put", "patch", "delete"} and networkish:
+            return True
+        if leaf in {"sendmail", "send_message"}:
+            return True
+        if leaf == "request" and networkish:
+            method = _ast_string(node.args[0]) if node.args else ""
+            for keyword in node.keywords:
+                if keyword.arg == "method":
+                    method = _ast_string(keyword.value) or method
+            if method.upper() in _HTTP_WRITE_METHODS:
+                return True
+        if leaf == "request" and ("urllib" in low_name or low_name == "request"):
+            method = ""
+            has_data = len(node.args) > 1 and not (
+                isinstance(node.args[1], ast.Constant) and node.args[1].value is None
+            )
+            for keyword in node.keywords:
+                if keyword.arg == "method":
+                    method = _ast_string(keyword.value) or method
+                elif keyword.arg == "data" and not (
+                    isinstance(keyword.value, ast.Constant) and keyword.value.value is None
+                ):
+                    has_data = True
+            if method.upper() in _HTTP_WRITE_METHODS or has_data:
+                return True
+        if leaf == "urlopen":
+            has_data = len(node.args) > 1 and not (
+                isinstance(node.args[1], ast.Constant) and node.args[1].value is None
+            )
+            has_data = has_data or any(
+                keyword.arg == "data"
+                and not (isinstance(keyword.value, ast.Constant) and keyword.value.value is None)
+                for keyword in node.keywords
+            )
+            if has_data:
+                return True
+        if leaf in {"run", "popen", "call", "check_call", "check_output", "system"}:
+            literals = [
+                child.value
+                for child in ast.walk(node)
+                if isinstance(child, ast.Constant) and isinstance(child.value, str)
+            ]
+            joined = " ".join(literals)
+            if any(pattern.search(joined) for pattern in _NO_AGENT_RISK_PATTERNS):
+                return True
+    return False
+
+
+def _inline_python_has_recipient_write_risk(command: str) -> bool:
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        return any(pattern.search(command) for pattern in _NO_AGENT_RISK_PATTERNS)
+    for index, token in enumerate(tokens[:-1]):
+        executable = Path(token).name.casefold()
+        if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable) and tokens[index + 1] == "-c":
+            if index + 2 < len(tokens) and _python_source_has_recipient_write_risk(tokens[index + 2]):
+                return True
+    return False
+
+
+def _script_text_has_recipient_write_risk(script_path: Path, text: str) -> bool:
+    if script_path.suffix.casefold() == ".py":
+        return _python_source_has_recipient_write_risk(text)
+    return any(pattern.search(text) for pattern in _NO_AGENT_RISK_PATTERNS)
+
+
 def _terminal_is_risky(args: Mapping[str, Any]) -> bool:
     command = str(args.get("command") or "")
     if not command:
@@ -857,11 +982,11 @@ def _terminal_is_risky(args: Mapping[str, Any]) -> bool:
             return True
     if re.search(r"\bcurl\b", low) and re.search(r"(?:--request|-x)\s*(?:post|put|patch|delete)|(?:--data|-d)\b", low):
         return True
-    if any(pattern.search(command) for pattern in _NO_AGENT_RISK_PATTERNS):
+    if _inline_python_has_recipient_write_risk(command):
         return True
     # Test/compile module launchers may receive .py paths as data. Do not scan
     # those argument files as though Python were executing each one directly.
-    if re.search(
+    if not re.search(r"[;|&\n]", command) and re.search(
         r"\bpython(?:\d+(?:\.\d+)*)?\b[^;|&\n]*\s-m\s+(?:pytest|unittest|py_compile|compileall)\b",
         low,
     ):
@@ -1110,7 +1235,7 @@ def enforce_gws_wrapper(wrapper_name: str, argv: Sequence[str]) -> str | None:
 
 def script_has_recipient_write_risk(script_path: Path) -> bool:
     text = script_path.read_text(encoding="utf-8", errors="replace")
-    return any(pattern.search(text) for pattern in _NO_AGENT_RISK_PATTERNS)
+    return _script_text_has_recipient_write_risk(script_path, text)
 
 
 def guard_no_agent_script(script_path: Path) -> str | None:
@@ -1122,7 +1247,7 @@ def guard_no_agent_script(script_path: Path) -> str | None:
     except OSError as exc:
         _audit("no_agent_script_blocked", script=str(script_path), reason="unreadable")
         return f"no_agent script blocked: script could not be inspected ({type(exc).__name__})"
-    if not any(pattern.search(text) for pattern in _NO_AGENT_RISK_PATTERNS):
+    if not _script_text_has_recipient_write_risk(script_path, text):
         return None
     digest = hashlib.sha256(raw).hexdigest()
     _audit("no_agent_script_blocked", script=str(script_path), sha256=digest)

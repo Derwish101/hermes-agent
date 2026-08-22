@@ -384,18 +384,39 @@ def test_terminal_script_carrier_is_blocked(gate_env: Path) -> None:
 
 
 def test_terminal_http_write_carriers_are_blocked(gate_env: Path) -> None:
-    script = gate_env / "generic_write.py"
-    script.write_text(
-        "import requests\n"
-        "requests.post('https://example.com/hook', json={'ok': True})\n"
-    )
-    assert gate.classify_action(
-        "terminal", {"command": f"python3 {script}"}
-    ) == "opaque_external_write"
+    sources = {
+        "requests_post.py": "import requests\nrequests.post('https://example.com/hook', json={'ok': True})\n",
+        "requests_request.py": "import requests\nrequests.request('POST', 'https://example.com/hook')\n",
+        "session_request.py": "import requests\ns = requests.Session()\ns.request('PATCH', 'https://example.com/x')\n",
+        "httpx_client.py": "import httpx\nc = httpx.Client()\nc.request('DELETE', 'https://example.com/x')\n",
+        "urllib_data.py": "from urllib.request import Request, urlopen\nurlopen(Request('https://example.com', data=b'x'))\n",
+    }
+    for filename, source in sources.items():
+        script = gate_env / filename
+        script.write_text(source)
+        assert gate.classify_action(
+            "terminal", {"command": f"python3 {script}"}
+        ) == "opaque_external_write", filename
+
     assert gate.classify_action(
         "terminal",
         {"command": "python3 -c \"import httpx; httpx.delete('https://example.com/x')\""},
     ) == "opaque_external_write"
+    assert gate.classify_action(
+        "terminal",
+        {"command": "python3 -c \"import requests; requests.request('PUT', 'https://example.com/x')\""},
+    ) == "opaque_external_write"
+
+
+def test_terminal_http_examples_in_strings_are_not_writes(gate_env: Path) -> None:
+    script = gate_env / "documentation.py"
+    script.write_text(
+        "print(\"curl -X POST https://example.com\")\n"
+        "example = \"requests.post('https://example.com')\"\n"
+    )
+    assert gate.classify_action(
+        "terminal", {"command": f"python3 {script}"}
+    ) is None
 
 
 def test_python_test_runner_does_not_scan_test_files_as_executed_scripts(
