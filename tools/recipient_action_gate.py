@@ -68,6 +68,14 @@ _NO_AGENT_RISK_PATTERNS = (
     re.compile(r"(?:send_message|reply_to_message|forward_message|whatsapp).{0,80}(?:send|reply|forward)", re.I | re.S),
     re.compile(r"\bgit\s+push\b", re.I),
     re.compile(r"\b(?:npx\s+)?vercel\b.{0,80}(?:\bdeploy\b|--prod\b)", re.I | re.S),
+    # Common direct HTTP/mail write carriers used from arbitrary Python scripts.
+    # This is defense-in-depth for terminal dispatch; provider wrappers remain
+    # the authoritative process-boundary enforcement where available.
+    re.compile(r"\b(?:requests|httpx)\s*\.\s*(?:post|put|patch|delete)\s*\(", re.I),
+    re.compile(r"\b(?:session|client|client_session)\s*\.\s*(?:post|put|patch|delete)\s*\(", re.I),
+    re.compile(r"\b(?:sendmail|send_message)\s*\(", re.I),
+    re.compile(r"\burlopen\s*\(.{0,300}\bmethod\s*=\s*['\"](?:POST|PUT|PATCH|DELETE)['\"]", re.I | re.S),
+    re.compile(r"\bcurl\b.{0,200}(?:--request|-X)\s*(?:POST|PUT|PATCH|DELETE)|\bcurl\b.{0,200}(?:--data|-d)\b", re.I | re.S),
 )
 _NO_AGENT_RUN_ENV = "HERMES_ACTION_GATE_NO_AGENT_RUN_ID"
 _NO_AGENT_RUN_DEFAULT_TTL_SECONDS = 900
@@ -849,6 +857,15 @@ def _terminal_is_risky(args: Mapping[str, Any]) -> bool:
             return True
     if re.search(r"\bcurl\b", low) and re.search(r"(?:--request|-x)\s*(?:post|put|patch|delete)|(?:--data|-d)\b", low):
         return True
+    if any(pattern.search(command) for pattern in _NO_AGENT_RISK_PATTERNS):
+        return True
+    # Test/compile module launchers may receive .py paths as data. Do not scan
+    # those argument files as though Python were executing each one directly.
+    if re.search(
+        r"\bpython(?:\d+(?:\.\d+)*)?\b[^;|&\n]*\s-m\s+(?:pytest|unittest|py_compile|compileall)\b",
+        low,
+    ):
+        return False
     # Inspect local script carriers only when the command can actually execute
     # or open them. Merely naming source files in git/rsync/diff commands is an
     # internal filesystem operation, not an external write.

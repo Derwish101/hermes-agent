@@ -383,6 +383,30 @@ def test_terminal_script_carrier_is_blocked(gate_env: Path) -> None:
     )
 
 
+def test_terminal_http_write_carriers_are_blocked(gate_env: Path) -> None:
+    script = gate_env / "generic_write.py"
+    script.write_text(
+        "import requests\n"
+        "requests.post('https://example.com/hook', json={'ok': True})\n"
+    )
+    assert gate.classify_action(
+        "terminal", {"command": f"python3 {script}"}
+    ) == "opaque_external_write"
+    assert gate.classify_action(
+        "terminal",
+        {"command": "python3 -c \"import httpx; httpx.delete('https://example.com/x')\""},
+    ) == "opaque_external_write"
+
+
+def test_python_test_runner_does_not_scan_test_files_as_executed_scripts(
+    gate_env: Path,
+) -> None:
+    test_file = gate_env / "test_http_client.py"
+    test_file.write_text("def test_client():\n    assert 'requests.post'\n")
+    command = f"python3 -m pytest -q {test_file}"
+    assert gate.classify_action("terminal", {"command": command}) is None
+
+
 def test_hashlib_sha256_is_not_misread_as_shell_script_carrier(gate_env: Path) -> None:
     command = "python3 -c \"import hashlib; print(hashlib.sha256(b'x').hexdigest())\""
     assert gate.classify_action("terminal", {"command": command}) is None
