@@ -3926,6 +3926,7 @@ def _run_job_script(
     script_path: str,
     workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None,
+    extra_env: Optional[dict[str, str]] = None,
 ) -> tuple[bool, str]:
     """Execute a cron job's data-collection script and capture its output.
 
@@ -4055,6 +4056,8 @@ def _run_job_script(
                 "errors": "replace",
             }
         env = build_subprocess_env()
+        if extra_env:
+            env.update(extra_env)
         env.update(env_overlay)
         # Use the job's workdir as the subprocess cwd when configured,
         # otherwise default to the scripts-dir parent (back-compat).
@@ -4114,11 +4117,114 @@ def _run_job_script(
         return False, f"Script execution failed: {exc}"
 
 
+def _run_output_validator(
+    job: dict,
+    *,
+    candidate_response: str,
+    script_output: str,
+    session_id: str,
+    workdir: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Validate and rewrite an agent response before cron delivery.
+
+    The validator is a trusted local script under ``HERMES_HOME/scripts``. It
+    receives a JSON envelope on stdin and must emit the complete
+    recipient-visible response on stdout. A missing/empty/non-zero validator
+    result fails closed: the unvalidated candidate is never returned.
+    """
+    validator_path = str(job.get("output_validator_script") or "").strip()
+    if not validator_path:
+        return True, candidate_response
+
+    scripts_dir = _get_hermes_home() / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    scripts_dir_resolved = scripts_dir.resolve()
+    try:
+        raw = Path(validator_path).expanduser()
+    except (ValueError, RuntimeError, OSError):
+        return False, "Output validator path is not a valid filesystem path"
+    path = raw.resolve() if raw.is_absolute() else (scripts_dir / raw).resolve()
+    try:
+        path.relative_to(scripts_dir_resolved)
+    except ValueError:
+        return False, "Output validator resolves outside the scripts directory"
+    if not path.is_file():
+        return False, f"Output validator not found: {path}"
+
+    suffix = path.suffix.lower()
+    if suffix in {".sh", ".bash"}:
+        bash = shutil.which("bash") or (
+            "/bin/bash" if os.path.isfile("/bin/bash") else None
+        )
+        if bash is None:
+            return False, "Output validator requires bash, but bash was not found"
+        argv = [bash, str(path)]
+        env_overlay: dict[str, str] = {}
+    else:
+        python_exe, env_overlay = _windows_cron_python_invocation(sys.executable)
+        argv = [python_exe, str(path)]
+
+    envelope = {
+        "candidate_response": candidate_response,
+        "script_output": script_output,
+        "session_id": session_id,
+        "job": {
+            "id": str(job.get("id") or ""),
+            "name": str(job.get("name") or ""),
+        },
+    }
+    try:
+        from tools.environments.local import build_subprocess_env
+
+        popen_kwargs = {}
+        if sys.platform == "win32":
+            popen_kwargs = {
+                "creationflags": windows_hide_flags(),
+                "encoding": "utf-8",
+                "errors": "replace",
+            }
+        env = build_subprocess_env()
+        env.update(env_overlay)
+        result = subprocess.run(
+            argv,
+            input=json.dumps(envelope, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            timeout=_get_script_timeout(),
+            cwd=workdir or str(path.parent),
+            env=env,
+            **popen_kwargs,
+        )
+        stdout = (result.stdout or "").strip()
+        stderr = (result.stderr or "").strip()
+        try:
+            from agent.redact import redact_sensitive_text
+
+            stdout = redact_sensitive_text(stdout)
+            stderr = redact_sensitive_text(stderr)
+        except Exception as exc:
+            logger.warning("Failed to redact output validator text: %s", exc)
+            return False, "Output validator redaction failed"
+
+        if result.returncode != 0:
+            safe_stderr = stderr.replace(candidate_response, "[REDACTED CANDIDATE]")
+            detail = f": {safe_stderr}" if safe_stderr else ""
+            return False, f"Output validator exited with code {result.returncode}{detail}"
+        if not stdout:
+            return False, "Output validator returned empty output"
+        return True, stdout
+    except subprocess.TimeoutExpired:
+        return False, "Output validator timed out"
+    except Exception as exc:
+        return False, f"Output validator execution failed: {exc}"
+
+
 def _run_job_script_with_claim_heartbeat(
     job: dict,
     script_path: str,
     workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None,
+    extra_env: Optional[dict[str, str]] = None,
 ) -> tuple[bool, str]:
     """Run a cron script while keeping its owned one-shot claim fresh.
 
@@ -4140,7 +4246,12 @@ def _run_job_script_with_claim_heartbeat(
         and schedule.get("kind") == "once"
         and owner
     ):
-        return _run_job_script(script_path, workdir=workdir, cancel_event=cancel_event)
+        return _run_job_script(
+            script_path,
+            workdir=workdir,
+            cancel_event=cancel_event,
+            extra_env=extra_env,
+        )
 
     job_id = str(job.get("id") or "")
     stop = threading.Event()
@@ -4171,10 +4282,20 @@ def _run_job_script_with_claim_heartbeat(
             job_id,
             exc_info=True,
         )
-        return _run_job_script(script_path, workdir=workdir, cancel_event=cancel_event)
+        return _run_job_script(
+            script_path,
+            workdir=workdir,
+            cancel_event=cancel_event,
+            extra_env=extra_env,
+        )
 
     try:
-        return _run_job_script(script_path, workdir=workdir, cancel_event=cancel_event)
+        return _run_job_script(
+            script_path,
+            workdir=workdir,
+            cancel_event=cancel_event,
+            extra_env=extra_env,
+        )
     finally:
         stop.set()
         # Event.wait() wakes immediately.  Keep completion bounded if the
@@ -5150,10 +5271,38 @@ def run_job(
             )
             _job_workdir = None
 
+        gate_error = None
+        env_overlay: dict[str, str] = {}
         try:
-            ok, output = _run_job_script_with_claim_heartbeat(
-                job, script_path, workdir=_job_workdir, cancel_event=cancel_event,
+            from tools.recipient_action_gate import prepare_no_agent_script_run, guard_no_agent_script
+
+            gate_script_path = Path(script_path).expanduser()
+            if not gate_script_path.is_absolute():
+                gate_script_path = _get_hermes_home() / "scripts" / gate_script_path
+            env_overlay, allowlisted, gate_error = prepare_no_agent_script_run(
+                gate_script_path.resolve(), job_id=job_id
             )
+            if not allowlisted and not gate_error:
+                gate_error = guard_no_agent_script(gate_script_path.resolve())
+        except Exception as exc:
+            # The action gate is a fail-closed security boundary. If its policy
+            # cannot be evaluated, no_agent code must not run unchecked.
+            gate_error = (
+                "no_agent script blocked: action-gate inspection failed "
+                f"({type(exc).__name__})"
+            )
+
+        try:
+            if gate_error:
+                ok, output = False, gate_error
+            else:
+                ok, output = _run_job_script_with_claim_heartbeat(
+                    job,
+                    script_path,
+                    workdir=_job_workdir,
+                    cancel_event=cancel_event,
+                    extra_env=env_overlay,
+                )
         except Exception as exc:
             logger.exception(
                 "Job '%s': script execution raised unexpectedly", job_id,
@@ -6329,6 +6478,27 @@ def run_job(
                     turn_exit_reason,
                 )
                 final_response = ""
+
+        # Optional delivery-boundary validator. The model may return a closed
+        # plan (for example source IDs + action codes) while the validator
+        # renders recipient-visible prose exclusively from the pre-run evidence
+        # packet. Never deliver the model candidate when validation fails.
+        if job.get("output_validator_script"):
+            if not prerun_script or not prerun_script[0]:
+                raise RuntimeError(
+                    "Output validator requires a successful pre-run script"
+                )
+            validator_ok, validated_response = _run_output_validator(
+                job,
+                candidate_response=final_response,
+                script_output=prerun_script[1],
+                session_id=_cron_session_id,
+                workdir=_job_workdir,
+            )
+            if not validator_ok:
+                raise RuntimeError(validated_response)
+            final_response = validated_response
+
         # Use a separate variable for log display; keep final_response clean
         # for delivery logic (empty response = no delivery).
         logged_response = final_response if final_response else "(No response generated)"

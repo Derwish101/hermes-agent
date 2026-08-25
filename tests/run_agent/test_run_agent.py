@@ -147,6 +147,9 @@ def test_direct_session_db_flushes_share_marker_claim(agent):
                 self.rows.append(m["content"])
             return list(range(1, len(messages) + 1))
 
+        def flush_token_counts(self):
+            """Match the persistence interface used after each durable write."""
+
     db = _BarrierDB()
     agent._session_db = db
     agent._session_db_created = True
@@ -2098,6 +2101,7 @@ class TestConcurrentToolExecution:
 
     def test_invoke_tool_dispatches_to_handle_function_call(self, agent):
         """_invoke_tool should route regular tools through handle_function_call."""
+        agent._current_user_task = "Verstuur dit direct"
         with patch("run_agent.handle_function_call", return_value="result") as mock_hfc:
             result = agent._invoke_tool("web_search", {"q": "test"}, "task-1")
             mock_hfc.assert_called_once_with(
@@ -2105,6 +2109,7 @@ class TestConcurrentToolExecution:
                 tool_call_id=None,
                 session_id=agent.session_id,
                 turn_id="",
+                user_task="Verstuur dit direct",
                 api_request_id="",
                 enabled_tools=list(agent.valid_tool_names),
                 skip_pre_tool_call_hook=True,
@@ -2174,10 +2179,12 @@ class TestConcurrentToolExecution:
             observed.append(kwargs)
             return '{"success": true}'
 
+        agent._current_user_task = "Verstuur dit direct"
         with patch("run_agent.handle_function_call", side_effect=handle_function_call):
             agent._execute_tool_calls_sequential(mock_msg, [], "task-1")
 
         assert observed[0]["tool_request_middleware_trace"] == trace
+        assert observed[0]["user_task"] == "Verstuur dit direct"
 
     def test_sequential_browser_type_callbacks_redact_api_key(self, agent):
         secret = "sk-proj-ABCD1234567890EFGH"
