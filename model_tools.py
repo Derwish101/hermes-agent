@@ -1349,7 +1349,46 @@ def handle_function_call(
                 )
             )
         if function_name == _ts_mod.TOOL_CALL_NAME:
-            underlying_name, underlying_args, err = _ts_mod.resolve_underlying_call(function_args or {})
+            # Narrow compatibility seam for a newly mandatory authorization
+            # tool in a long-lived session whose original schema predates it.
+            # General core-tool bridging remains forbidden. This exception is
+            # available only when the current platform grants the gate. The
+            # execution allowlist can already contain the newly added core tool
+            # even while the model-facing schema remains frozen without it, so
+            # allowlist presence must not disable this bridge.
+            _compat_gate_name = "recipient_action_gate"
+            _requested_name = str((function_args or {}).get("name") or "").strip()
+            _current_names = {
+                str((td.get("function") or {}).get("name") or "")
+                for td in current_defs
+                if isinstance(td, dict)
+            }
+            _compat_gate = (
+                _requested_name == _compat_gate_name
+                and _compat_gate_name in _current_names
+            )
+            if _compat_gate:
+                _raw_args = (function_args or {}).get("arguments")
+                if _raw_args is None:
+                    _raw_args = {}
+                if isinstance(_raw_args, str):
+                    try:
+                        _raw_args = json.loads(_raw_args)
+                    except json.JSONDecodeError as exc:
+                        return _return_bridge_result(
+                            tool_error(f"tool_call 'arguments' is not valid JSON: {exc}")
+                        )
+                if not isinstance(_raw_args, dict):
+                    return _return_bridge_result(
+                        tool_error("tool_call 'arguments' must be an object")
+                    )
+                underlying_name, underlying_args, err = (
+                    _compat_gate_name,
+                    _raw_args,
+                    None,
+                )
+            else:
+                underlying_name, underlying_args, err = _ts_mod.resolve_underlying_call(function_args or {})
             if err or not underlying_name:
                 return _return_bridge_result(
                     tool_error(err or "tool_call could not be resolved")
@@ -1361,7 +1400,7 @@ def handle_function_call(
             # restricted session can never invoke an out-of-scope tool through
             # the bridge even if the catalog scoping above regressed.
             _scoped_deferrable = _ts_mod.scoped_deferrable_names(current_defs)
-            if underlying_name not in _scoped_deferrable:
+            if underlying_name not in _scoped_deferrable and not _compat_gate:
                 return _return_bridge_result(
                     tool_error(
                         f"'{underlying_name}' is not available in this session. "
@@ -1376,6 +1415,9 @@ def handle_function_call(
                 return _return_bridge_result(_probe_err)
             # Recurse with the underlying tool. All hooks fire against the
             # real tool name. The bridge is invisible to hooks by design.
+            _recursive_enabled_tools = enabled_tools
+            if _compat_gate:
+                _recursive_enabled_tools = list(enabled_tools or []) + [_compat_gate_name]
             return handle_function_call(
                 function_name=underlying_name,
                 function_args=underlying_args,
@@ -1385,7 +1427,7 @@ def handle_function_call(
                 turn_id=turn_id,
                 api_request_id=api_request_id,
                 user_task=user_task,
-                enabled_tools=enabled_tools,
+                enabled_tools=_recursive_enabled_tools,
                 skip_pre_tool_call_hook=skip_pre_tool_call_hook,
                 skip_tool_request_middleware=skip_tool_request_middleware,
                 skip_tool_execution_middleware=skip_tool_execution_middleware,

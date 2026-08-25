@@ -57,6 +57,11 @@ _HERMES_CORE_TOOLS = [
     "text_to_speech",
     # Planning & memory
     "todo", "memory",
+    # Recipient-visible action authorization. This must remain a core tool:
+    # provider/process-boundary guards can require a permit on any platform,
+    # so hiding the permit issuer behind an optional/deferred toolset creates
+    # an impossible fail-closed workflow.
+    "recipient_action_gate",
     # NOTE: the desktop Project tools (project_list/create/switch) are
     # deliberately NOT here. They only make sense where a GUI can follow the
     # move, so they live in the `project` toolset and are enabled solely by the
@@ -219,6 +224,12 @@ TOOLSETS = {
     "memory": {
         "description": "Persistent memory across sessions (personal notes + user profile)",
         "tools": ["memory"],
+        "includes": []
+    },
+
+    "security": {
+        "description": "Authorize exact recipient-visible and external write actions before execution",
+        "tools": ["recipient_action_gate"],
         "includes": []
     },
 

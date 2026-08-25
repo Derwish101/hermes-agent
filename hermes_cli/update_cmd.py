@@ -8883,6 +8883,14 @@ def _cmd_update_impl(args, gateway_mode: bool):
         # path forwards it to the update receipt.
         killed_pids: set = set()
 
+        if bool(getattr(args, "no_restart", False)):
+            # Transactional updaters may need to restore local overlays and run
+            # deployment-specific preflights before any gateway loads the new
+            # code. Do not mutate gateway process state in this mode.
+            print("→ Gateway restart deferred by --no-restart")
+            _finish_dashboard_update_cleanup(node_failures)
+            return
+
         # Auto-restart ALL gateways after update.
         # The code update (git pull) is shared across all profiles, so every
         # running gateway needs restarting to pick up the new code.

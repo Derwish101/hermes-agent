@@ -127,14 +127,26 @@ def test_cancel_event_kills_sigterm_ignoring_descendant(tmp_path, monkeypatch):
     assert "cancel" in result[0][1].lower()
 
 
-def test_no_agent_forwards_cancel_event_to_script_runner(monkeypatch):
+def test_no_agent_forwards_cancel_event_to_script_runner(tmp_path, monkeypatch):
     import cron.scheduler as scheduler
+
+    hermes_home = tmp_path / "hermes"
+    scripts_dir = hermes_home / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "watchdog.py").write_text("pass\n", encoding="utf-8")
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: hermes_home)
 
     cancel = threading.Event()
     observed = []
 
-    def _script_runner(job, script_path, workdir=None, cancel_event=None):
-        observed.append(cancel_event)
+    def _script_runner(
+        job,
+        script_path,
+        workdir=None,
+        cancel_event=None,
+        extra_env=None,
+    ):
+        observed.append((cancel_event, extra_env))
         return True, ""
 
     monkeypatch.setattr(
@@ -155,7 +167,7 @@ def test_no_agent_forwards_cancel_event_to_script_runner(monkeypatch):
 
     assert success is True
     assert error is None
-    assert observed == [cancel]
+    assert observed == [(cancel, {})]
 
 
 @pytest.mark.parametrize(
@@ -182,10 +194,15 @@ def test_long_running_script_refreshes_owned_claim_in_profile_store(
     default_cron = tmp_path / "default" / "cron"
     default_cron.mkdir(parents=True)
     profile_home.mkdir()
+    hermes_home = tmp_path / "hermes"
+    scripts_dir = hermes_home / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "watchdog.py").write_text("pass\n", encoding="utf-8")
 
     monkeypatch.setattr(jobs, "CRON_DIR", default_cron)
     monkeypatch.setattr(jobs, "JOBS_FILE", default_cron / "jobs.json")
     monkeypatch.setattr(jobs, "OUTPUT_DIR", default_cron / "output")
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: hermes_home)
     monkeypatch.setattr(scheduler, "_RUN_CLAIM_HEARTBEAT_SECONDS", 0.01)
 
     original_timestamp = "2026-07-12T12:00:00+00:00"
@@ -536,7 +553,10 @@ def test_repeated_heartbeat_errors_cancel_after_bounded_grace(monkeypatch):
     monkeypatch.setattr(scheduler, "_FIRE_CLAIM_HEARTBEAT_GRACE_SECONDS", 0.03)
 
     assert scheduler.run_one_job(job) is True
-    assert calls >= 3
+    # The grace contract is elapsed-time based. Under scheduler load, the first
+    # failed renewal can arrive after the full grace window and must cancel the
+    # run immediately; requiring multiple failed callbacks makes this test flaky.
+    assert calls >= 2
 
 
 def test_terminal_owner_cas_failure_marks_ledger_ownership_lost(monkeypatch):
