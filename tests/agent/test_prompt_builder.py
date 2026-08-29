@@ -24,6 +24,7 @@ from agent.prompt_builder import (
     _CONTEXT_FILE_DYNAMIC_CEILING,
     DEFAULT_AGENT_IDENTITY,
     drain_truncation_warnings,
+    TASK_COMPLETION_GUIDANCE,
     TOOL_USE_ENFORCEMENT_GUIDANCE,
     TOOL_USE_ENFORCEMENT_MODELS,
     OPENAI_MODEL_EXECUTION_GUIDANCE,
@@ -925,6 +926,13 @@ class TestToolUseEnforcementGuidance:
     def test_guidance_requires_action(self):
         assert "MUST" in TOOL_USE_ENFORCEMENT_GUIDANCE
 
+    def test_completion_rules_have_one_universal_owner(self):
+        assert "Keep working until the task is actually complete" not in (
+            TOOL_USE_ENFORCEMENT_GUIDANCE
+        )
+        assert "Do not stop after writing a stub" in TASK_COMPLETION_GUIDANCE
+        assert "Reporting a blocker honestly" in TASK_COMPLETION_GUIDANCE
+
 
 
 
@@ -971,6 +979,12 @@ class TestOpenAIModelExecutionGuidance:
     def test_guidance_gates_completion_on_verification(self):
         text = OPENAI_MODEL_EXECUTION_GUIDANCE.lower()
         assert "plausible subset" in text
+
+    def test_tool_persistence_does_not_duplicate_completion_owner(self):
+        text = OPENAI_MODEL_EXECUTION_GUIDANCE
+        assert "Keep calling tools until:" not in text
+        assert "Do not stop early" in text
+        assert "every named acceptance criterion is verified" in text
 
 
 class TestExecutionGuidanceModels:
