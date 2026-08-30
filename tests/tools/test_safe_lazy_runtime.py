@@ -45,6 +45,7 @@ def safe_lazy_runtime(monkeypatch):
     raw_defs = [_tool_def(name) for name in sorted(APPROVED_LAZY_CORE | DIRECT_FIXTURE)]
 
     monkeypatch.setattr(tool_search, "load_config", lambda: config)
+    monkeypatch.setattr(tool_search, "load_config_readonly", lambda: config)
     monkeypatch.setattr(model_tools.registry, "get_definitions", lambda *_args, **_kwargs: list(raw_defs))
     model_tools._clear_tool_defs_cache()
     yield model_tools, raw_defs
@@ -85,18 +86,18 @@ def test_model_tools_runtime_search_and_describe_each_approved_tool(
 
     search = json.loads(model_tools.handle_function_call(
         "tool_search",
-        {"query": name, "limit": 20},
+        {"queries": [name], "limit": 20},
         enabled_toolsets=["hermes-cli"],
     ))
-    assert any(hit["name"] == name for hit in search["matches"])
+    assert any(name in group["matches"] for group in search["results"])
 
     described = json.loads(model_tools.handle_function_call(
         "tool_describe",
-        {"name": name},
+        {"names": [name]},
         enabled_toolsets=["hermes-cli"],
     ))
-    assert described["name"] == name
-    assert described["parameters"]["type"] == "object"
+    assert name in described["tools"]
+    assert described["tools"][name]["parameters"]["type"] == "object"
 
 
 def test_model_tools_runtime_bridge_rejects_out_of_scope_lazy_tool(safe_lazy_runtime):
