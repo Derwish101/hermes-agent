@@ -1028,13 +1028,21 @@ def test_visible_providers_reuses_pool_video_feature_snapshot(monkeypatch):
 # ``_RECENTLY_SHIPPED_TOOLSETS`` closes that gap for toolsets new enough that
 # absence from a saved list cannot mean the user declined them.
 #
-# Every assertion here is a subset test against that set, which passes
-# vacuously once it empties out — and empty is the steady state between
-# releases. Skip loudly rather than going quietly green.
-_requires_recently_shipped = pytest.mark.skipif(
-    not _RECENTLY_SHIPPED_TOOLSETS,
-    reason="no toolset is currently inside its first release",
-)
+# Production legitimately leaves this set empty between releases.  The
+# regressions must still execute in that steady state, so exercise the exact
+# production path with a representative built-in toolset promoted to
+# "recently shipped" for the duration of each test.
+@pytest.fixture
+def recently_shipped_toolset(monkeypatch):
+    import sys
+    import hermes_cli.tools_config as tools_config
+
+    synthetic_recent = frozenset({"cronjob"})
+    monkeypatch.setattr(tools_config, "_RECENTLY_SHIPPED_TOOLSETS", synthetic_recent)
+    monkeypatch.setattr(
+        sys.modules[__name__], "_RECENTLY_SHIPPED_TOOLSETS", synthetic_recent
+    )
+    return synthetic_recent
 
 
 def _saved_list_from_before(platform="cli"):
@@ -1058,8 +1066,9 @@ def _saved_list_from_before(platform="cli"):
     }
 
 
-@_requires_recently_shipped
-def test_saved_list_gains_toolsets_that_shipped_after_it_was_written():
+def test_saved_list_gains_toolsets_that_shipped_after_it_was_written(
+    recently_shipped_toolset,
+):
     """The bug: a frozen list never gained a newly shipped toolset, so
     composite users got it on upgrade and picker users silently did not."""
     on_composite = _get_platform_tools(
@@ -1074,8 +1083,7 @@ def test_saved_list_gains_toolsets_that_shipped_after_it_was_written():
     assert _RECENTLY_SHIPPED_TOOLSETS <= (on_composite & on_saved_list)
 
 
-@_requires_recently_shipped
-def test_unchecking_the_new_toolset_sticks():
+def test_unchecking_the_new_toolset_sticks(recently_shipped_toolset):
     """Saving records it as offered, so the next read reads absence as a
     decline instead of turning it back on."""
     config = {"platform_toolsets": {"cli": ["hermes-cli"]}}
@@ -1088,8 +1096,7 @@ def test_unchecking_the_new_toolset_sticks():
     assert not (_RECENTLY_SHIPPED_TOOLSETS & reread)
 
 
-@_requires_recently_shipped
-def test_agent_disabled_toolsets_still_wins():
+def test_agent_disabled_toolsets_still_wins(recently_shipped_toolset):
     """The other way to say no — a global suppression list applied last."""
     config = _saved_list_from_before()
     config["agent"] = {"disabled_toolsets": sorted(_RECENTLY_SHIPPED_TOOLSETS)}
@@ -1099,8 +1106,9 @@ def test_agent_disabled_toolsets_still_wins():
     assert not (_RECENTLY_SHIPPED_TOOLSETS & enabled)
 
 
-@_requires_recently_shipped
-def test_agent_disabled_toolsets_json_array_string_form_still_wins():
+def test_agent_disabled_toolsets_json_array_string_form_still_wins(
+    recently_shipped_toolset,
+):
     """#86661: the suppression list may arrive as a JSON-array string (e.g.
     `hermes config set agent.disabled_toolsets '["memory"]'`). It must be
     parsed, not treated as one dead toolset name that filters nothing."""
@@ -1116,8 +1124,9 @@ def test_agent_disabled_toolsets_json_array_string_form_still_wins():
     assert not (_RECENTLY_SHIPPED_TOOLSETS & enabled)
 
 
-@_requires_recently_shipped
-def test_agent_disabled_toolsets_python_literal_string_form_still_wins():
+def test_agent_disabled_toolsets_python_literal_string_form_still_wins(
+    recently_shipped_toolset,
+):
     """Single-quoted Python-literal form (as written by some config editors)
     must resolve the same way as the JSON form."""
     config = _saved_list_from_before()
@@ -1129,8 +1138,9 @@ def test_agent_disabled_toolsets_python_literal_string_form_still_wins():
     assert not (_RECENTLY_SHIPPED_TOOLSETS & enabled)
 
 
-@_requires_recently_shipped
-def test_platforms_whose_composite_excludes_it_are_left_narrow():
+def test_platforms_whose_composite_excludes_it_are_left_narrow(
+    recently_shipped_toolset,
+):
     """Parity is the justification, so don't widen a deliberately small
     composite (hermes-acp, hermes-webhook) that never carried the toolset."""
     from toolsets import TOOLSETS, resolve_toolset
