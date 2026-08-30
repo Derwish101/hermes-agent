@@ -356,6 +356,25 @@ _FTS_TRIGGERS = (
 )
 
 
+def fts_trigram_disabled() -> bool:
+    """True when the operator opted out of the trigram index.
+
+    ``HERMES_DISABLE_FTS_TRIGRAM`` makes the runtime behave exactly like a
+    SQLite build without the trigram tokenizer: the table is never created
+    (an existing one is dropped by ``_ensure_fts_schema``), CJK substring
+    search falls back to LIKE, and every maintenance path skips the trigram
+    half via ``_trigram_available``. The index costs ~2.6x the bytes of the
+    base index, so mostly-Latin-script deployments pay a large storage tax
+    for a capability they never exercise.
+    """
+    return os.getenv("HERMES_DISABLE_FTS_TRIGRAM", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER NOT NULL

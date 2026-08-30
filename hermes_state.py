@@ -84,6 +84,7 @@ from hermes_state_common import (  # noqa: F401  (re-exported for back-compat)
     FTS_TRIGRAM_SQL,
     LEGACY_FTS_SQL,
     LEGACY_FTS_TRIGRAM_SQL,
+    fts_trigram_disabled,
     MAX_FTS5_QUERY_CHARS,
     SCHEMA_SQL,
     SCHEMA_VERSION,
@@ -5230,6 +5231,20 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
     ) -> bool:
         status = self._fts_table_probe(cursor, table_name)
         if status is None:
+            return False
+        if table_name == "messages_fts_trigram" and fts_trigram_disabled():
+            # Operator opt-out (HERMES_DISABLE_FTS_TRIGRAM): behave like a
+            # build without the trigram tokenizer. Triggers go first so no
+            # message write can fire into a dropped table; the src view and
+            # shadow tables go with the virtual table. Reporting False routes
+            # every caller onto the trigram-unavailable path it already has.
+            cursor.executescript(
+                "DROP TRIGGER IF EXISTS messages_fts_trigram_insert;"
+                "DROP TRIGGER IF EXISTS messages_fts_trigram_delete;"
+                "DROP TRIGGER IF EXISTS messages_fts_trigram_update;"
+                "DROP TABLE IF EXISTS messages_fts_trigram;"
+                "DROP VIEW IF EXISTS messages_fts_trigram_src;"
+            )
             return False
         try:
             # Run even when the virtual table exists so any dropped or missing
