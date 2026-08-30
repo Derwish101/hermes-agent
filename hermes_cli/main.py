@@ -11862,7 +11862,7 @@ def cmd_prompt_size(args):
     """Show a byte/char breakdown of the system prompt + tool schemas."""
     from hermes_cli.prompt_size import cmd_prompt_size as _impl
 
-    _impl(args)
+    return _impl(args)
 
 
 def cmd_logs(args):

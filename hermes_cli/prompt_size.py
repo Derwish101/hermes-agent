@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -362,16 +363,17 @@ def render_breakdown(data: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def cmd_prompt_size(args: Any) -> None:
+def cmd_prompt_size(args: Any) -> int:
     """Entry point for ``hermes prompt-size``."""
     platform = getattr(args, "platform", "cli") or "cli"
     as_json = getattr(args, "json", False)
     try:
         data = compute_prompt_breakdown(platform)
     except Exception as e:
-        print(f"Could not compute prompt-size breakdown: {e}")
-        return
+        print(f"Could not compute prompt-size breakdown: {e}", file=sys.stderr)
+        return 1
     if as_json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         print(render_breakdown(data))
+    return 0

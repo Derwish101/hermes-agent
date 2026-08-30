@@ -7,10 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 
+import hermes_cli.prompt_size as prompt_size_module
 from hermes_cli.prompt_size import (
     _SKILLS_BLOCK_RE,
     _build_inspection_agent,
     _compute_skills_breakdown,
+    cmd_prompt_size,
     compute_prompt_breakdown,
     render_breakdown,
 )
@@ -52,6 +54,48 @@ def test_runs_offline_without_credentials(isolated_home, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     data = compute_prompt_breakdown("cli")
     assert data["system_prompt"]["bytes"] > 0
+
+
+def test_cmd_json_is_one_parseable_document_even_with_control_chars(monkeypatch, capsys):
+    payload = {
+        "platform": "cli",
+        "model": "test",
+        "skills_breakdown": [{"name": "demo", "path": "line1\nline2\tend"}],
+    }
+    monkeypatch.setattr(
+        prompt_size_module,
+        "compute_prompt_breakdown",
+        lambda platform: payload,
+    )
+
+    rc = cmd_prompt_size(SimpleNamespace(platform="cli", json=True))
+
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    assert json.loads(captured.out) == payload
+
+
+def test_cmd_failure_is_stderr_and_nonzero(monkeypatch, capsys):
+    def fail(_platform):
+        raise RuntimeError("diagnostic exploded")
+
+    monkeypatch.setattr(prompt_size_module, "compute_prompt_breakdown", fail)
+
+    rc = cmd_prompt_size(SimpleNamespace(platform="cli", json=True))
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert captured.err == "Could not compute prompt-size breakdown: diagnostic exploded\n"
+
+
+def test_main_wrapper_propagates_prompt_size_return_code(monkeypatch):
+    from hermes_cli import main as main_module
+
+    monkeypatch.setattr(prompt_size_module, "cmd_prompt_size", lambda _args: 7)
+
+    assert main_module.cmd_prompt_size(SimpleNamespace()) == 7
 
 
 
