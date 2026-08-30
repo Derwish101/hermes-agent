@@ -15,13 +15,16 @@ problem. When activated, MCP and plugin tools are replaced in the
 model-visible tools array by three bridge tools, and the model loads each
 specific tool's schema on demand.
 
-:::info Built-in Hermes tools never defer
+:::info Built-in Hermes tools are direct by default
 The tools that make up Hermes' core capability set (`terminal`,
 `read_file`, `write_file`, `patch`, `search_files`, `todo`, `memory`,
 `browser_*`, `web_search`, `web_extract`, `clarify`, `execute_code`,
 `delegate_task`, `session_search`, and the rest of
-`_HERMES_CORE_TOOLS`) are *always* loaded directly. Only MCP tools and
-non-core plugin tools are eligible for deferral.
+`_HERMES_CORE_TOOLS`) are loaded directly by default. MCP tools and non-core
+plugin tools are eligible for deferral. An opt-in `core_mode: safe_lazy`
+also defers only a reviewed specialist-core allowlist. Recipient gating,
+file/terminal verification, skills routing, clarification, planning, code
+execution, and web search remain pinned direct and cannot be hidden by config.
 :::
 
 ## How it works
@@ -81,6 +84,7 @@ tools:
     max_search_limit: 20
     listing: auto       # embed a grouped name+description catalog manifest
     listing_max_tokens: 4000
+    core_mode: direct   # direct (default) or safe_lazy
 ```
 
 | Key | Default | Meaning |
@@ -91,6 +95,7 @@ tools:
 | `max_search_limit` | `20` | Hard upper bound the model can request via `limit`. Range 1–50. |
 | `listing` | `auto` | Embed a skills-style manifest of every deferred tool (name + first sentence of its description, ≤60 chars, grouped by MCP server) in the `tool_search` bridge description. `auto` includes it when it fits the budget (falling back to names-only, then to the tier-2 server summary); `on`/`off` force either way. |
 | `listing_max_tokens` | `4000` | Absolute cap on the embedded listing, regardless of context size. Range 200–60000. Large catalogs degrade to names-only or per-server summaries, keeping full schemas available through search. |
+| `core_mode` | `direct` | `direct` preserves the existing core surface. `safe_lazy` moves only reviewed specialist tools (browser, desktop, cron, delegation, media, explicit memory/session lookup, and web extraction) behind the same bridge. Safety, file/terminal verification, skills, clarify, todo, execute_code, and web_search stay direct. Unknown values fail closed to `direct`. |
 
 ### Why the listing exists
 

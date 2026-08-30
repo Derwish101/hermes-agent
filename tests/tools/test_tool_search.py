@@ -63,22 +63,52 @@ class TestConfigParsing:
 
 
 # ---------------------------------------------------------------------------
-# Classification — the hard invariant: core tools NEVER defer.
+# Classification — direct by default, with fail-closed safe lazy ownership.
 # ---------------------------------------------------------------------------
 
 
 class TestClassification:
-    def test_core_tools_never_defer(self):
-        """The critical invariant from the OpenClaw report."""
-        from tools.tool_search import is_deferrable_tool_name
-        # Sample of core tools from _HERMES_CORE_TOOLS.
+    def test_core_tools_stay_direct_by_default(self):
+        """Default behavior stays byte-compatible with the existing invariant."""
+        from tools.tool_search import ToolSearchConfig, is_deferrable_tool_name
+        cfg = ToolSearchConfig.from_raw({"core_mode": "direct"})
         for core_name in ["terminal", "read_file", "write_file", "patch",
                           "search_files", "todo", "memory", "browser_navigate",
                           "web_search", "session_search", "clarify",
                           "execute_code", "delegate_task", "send_message"]:
-            assert not is_deferrable_tool_name(core_name), (
-                f"Core tool '{core_name}' must NEVER be deferrable"
-            )
+            assert not is_deferrable_tool_name(core_name, cfg), core_name
+
+    def test_safe_lazy_keeps_safety_and_execution_primitives_direct(self):
+        from tools.tool_search import ToolSearchConfig, is_deferrable_tool_name
+        cfg = ToolSearchConfig.from_raw({"core_mode": "safe_lazy"})
+        for name in [
+            "recipient_action_gate", "terminal", "process", "read_file",
+            "write_file", "patch", "search_files", "skills_list",
+            "skill_view", "skill_manage", "clarify", "todo",
+            "execute_code", "web_search",
+        ]:
+            assert not is_deferrable_tool_name(name, cfg), name
+
+    def test_safe_lazy_defers_exactly_the_approved_ten_core_tools(self):
+        from toolsets import _HERMES_LAZY_CORE_TOOLS
+        from tools.tool_search import ToolSearchConfig, is_deferrable_tool_name
+
+        expected = frozenset({
+            "browser_exec", "computer_use", "cronjob", "delegate_task",
+            "image_generate", "memory", "session_search", "text_to_speech",
+            "vision_analyze", "web_extract",
+        })
+        assert _HERMES_LAZY_CORE_TOOLS == expected
+
+        cfg = ToolSearchConfig.from_raw({"core_mode": "safe_lazy"})
+        for name in expected:
+            assert is_deferrable_tool_name(name, cfg), name
+
+    def test_invalid_core_mode_fails_closed_to_direct(self):
+        from tools.tool_search import ToolSearchConfig, is_deferrable_tool_name
+        cfg = ToolSearchConfig.from_raw({"core_mode": "hide_everything"})
+        assert cfg.core_mode == "direct"
+        assert not is_deferrable_tool_name("computer_use", cfg)
 
     def test_bridge_tools_never_defer(self):
         from tools.tool_search import is_deferrable_tool_name, BRIDGE_TOOL_NAMES
