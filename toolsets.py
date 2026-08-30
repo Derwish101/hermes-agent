@@ -92,6 +92,30 @@ _HERMES_CORE_TOOLS = [
     "computer_use",
 ]
 
+# Safety and execution primitives that must remain directly visible even when
+# safe core lazy disclosure is enabled. New core tools are direct by default.
+_HERMES_PINNED_DIRECT_TOOLS = frozenset({
+    "recipient_action_gate",
+    "terminal", "process",
+    "read_file", "write_file", "patch", "search_files",
+    "skills_list", "skill_view", "skill_manage",
+    "clarify", "todo", "execute_code", "web_search",
+})
+
+# Reviewed specialist-core tools eligible for opt-in lazy disclosure through
+# tool_search -> tool_describe -> tool_call. They stay enabled and registered;
+# only their full model-facing schemas move behind the existing bridge.
+_HERMES_LAZY_CORE_TOOLS = frozenset({
+    "browser_exec", "computer_use", "cronjob", "delegate_task",
+    "image_generate", "memory", "session_search", "text_to_speech",
+    "vision_analyze", "web_extract",
+})
+
+if _HERMES_PINNED_DIRECT_TOOLS & _HERMES_LAZY_CORE_TOOLS:
+    raise RuntimeError("Pinned-direct and lazy-core tool sets must not overlap")
+if not _HERMES_LAZY_CORE_TOOLS.issubset(_HERMES_CORE_TOOLS):
+    raise RuntimeError("Every lazy-core tool must be part of _HERMES_CORE_TOOLS")
+
 # Webhook events may originate from untrusted third-party content (for example,
 # public PR titles/comments). Keep the default webhook toolset intentionally
 # constrained to avoid local file/system execution by prompt injection.

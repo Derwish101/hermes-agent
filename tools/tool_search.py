@@ -2,13 +2,15 @@
 
 When enabled, MCP and non-core plugin tools are replaced in the model-visible
 tools array by three bridge tools — ``tool_search``, ``tool_describe``,
-``tool_call`` — and surfaced on demand. Core Hermes tools never defer.
+``tool_call`` — and surfaced on demand. Core Hermes tools remain direct by
+default; an opt-in safe mode may defer only a reviewed specialist subset.
 
 Design constraints this module is built around (see ``openclaw-tool-search-report``
 for the full rationale):
 
-* Core tools defined in ``toolsets._HERMES_CORE_TOOLS`` are *never* deferred.
-  Always-load means always-load. No exceptions.
+* Core tools defined in ``toolsets._HERMES_CORE_TOOLS`` remain direct by
+  default. ``core_mode=safe_lazy`` may defer only
+  ``_HERMES_LAZY_CORE_TOOLS``; ``_HERMES_PINNED_DIRECT_TOOLS`` never defer.
 * Session-gated GUI toolsets (``desktop_ui``, ``project``) are also never
   deferred. They stay off the core list so CLI and messaging never pay for
   their schemas, but once a session enables them they stay in the
@@ -110,6 +112,10 @@ class ToolSearchConfig:
     # Absolute cap on the embedded listing, regardless of context size.
     # Effective budget = min(listing_max_tokens, threshold_pct% of context).
     listing_max_tokens: int = 4000
+    # ``direct`` preserves today's always-direct core surface. ``safe_lazy``
+    # defers only the reviewed specialist set; pinned safety/execution tools
+    # remain direct regardless of configuration.
+    core_mode: str = "direct"  # "direct" | "safe_lazy"
 
     @classmethod
     def from_raw(cls, raw: Any) -> "ToolSearchConfig":
@@ -158,6 +164,8 @@ class ToolSearchConfig:
         else:
             listing = "auto"
         listing_max_tokens = max(200, min(60000, _safe_int(raw.get("listing_max_tokens"), 4000)))
+        core_mode_raw = str(raw.get("core_mode", "direct")).strip().lower()
+        core_mode = core_mode_raw if core_mode_raw in ("direct", "safe_lazy") else "direct"
 
         return cls(
             enabled=enabled,
@@ -166,6 +174,7 @@ class ToolSearchConfig:
             max_search_limit=max_search_limit,
             listing=listing,
             listing_max_tokens=listing_max_tokens,
+            core_mode=core_mode,
         )
 
 
@@ -216,17 +225,25 @@ def load_config_readonly() -> ToolSearchConfig:
 # ---------------------------------------------------------------------------
 
 
-def _core_tool_names() -> frozenset[str]:
-    """Return the set of tool names that must NEVER be deferred.
+def _core_disclosure_sets() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Return (all core, pinned direct, reviewed lazy core) tool names.
 
     Imported lazily because ``toolsets`` imports from ``tools.registry``
     and we don't want a hard cycle.
     """
     try:
-        from toolsets import _HERMES_CORE_TOOLS
-        return frozenset(_HERMES_CORE_TOOLS)
+        from toolsets import (
+            _HERMES_CORE_TOOLS,
+            _HERMES_LAZY_CORE_TOOLS,
+            _HERMES_PINNED_DIRECT_TOOLS,
+        )
+        return (
+            frozenset(_HERMES_CORE_TOOLS),
+            frozenset(_HERMES_PINNED_DIRECT_TOOLS),
+            frozenset(_HERMES_LAZY_CORE_TOOLS),
+        )
     except Exception:
-        return frozenset()
+        return frozenset(), frozenset(), frozenset()
 
 
 # Session-gated GUI toolsets. Off ``_HERMES_CORE_TOOLS`` so non-GUI clients
@@ -234,19 +251,26 @@ def _core_tool_names() -> frozenset[str]:
 _DIRECT_SURFACE_TOOLSETS = frozenset({"desktop_ui", "project"})
 
 
-def is_deferrable_tool_name(name: str) -> bool:
+def is_deferrable_tool_name(
+    name: str,
+    config: Optional[ToolSearchConfig] = None,
+) -> bool:
     """Return True if a tool with this name is *eligible* for deferral.
 
-    A tool is deferrable iff it is registered with an MCP toolset prefix
-    OR it is neither in ``_HERMES_CORE_TOOLS`` nor a session-gated GUI
-    surface toolset. Core and direct surface tools are never deferred even
-    when their toolset is technically plugin-provided (this protects
-    against accidental shadowing).
+    A tool is deferrable iff it is registered with an MCP toolset prefix,
+    is a non-core plugin tool outside a session-gated GUI surface, or is one
+    of the exact reviewed lazy-core tools while ``core_mode=safe_lazy``.
+    Bridge, pinned-direct, and session-gated GUI tools are never deferred.
     """
     if name in BRIDGE_TOOL_NAMES:
         return False
-    if name in _core_tool_names():
+    if config is None:
+        config = load_config()
+    core_names, pinned_direct, lazy_core = _core_disclosure_sets()
+    if name in pinned_direct:
         return False
+    if name in core_names:
+        return config.core_mode == "safe_lazy" and name in lazy_core
     # Check registry toolset for MCP prefix.
     try:
         from tools.registry import registry
@@ -265,6 +289,7 @@ def is_deferrable_tool_name(name: str) -> bool:
 
 def _describe_classification(
     name: str,
+    config: Optional[ToolSearchConfig] = None,
 ) -> Literal["available", "not_found", "not_deferrable"]:
     """Classify a describe name without treating unknown names as errors."""
     try:
@@ -272,24 +297,25 @@ def _describe_classification(
         entry = registry.get_entry(name)
     except Exception:
         return "not_found"
-    if entry is None:
+    if entry is None and name not in BRIDGE_TOOL_NAMES:
         return "not_found"
-    if (
-        name in BRIDGE_TOOL_NAMES
-        or name in _core_tool_names()
-        or entry.toolset in _DIRECT_SURFACE_TOOLSETS
-    ):
-        return "not_deferrable"
-    return "available"
+    if is_deferrable_tool_name(name, config):
+        return "available"
+    return "not_deferrable"
 
 
-def classify_tools(tool_defs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def classify_tools(
+    tool_defs: List[Dict[str, Any]],
+    config: Optional[ToolSearchConfig] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Split a tool-defs list into (visible, deferrable).
 
     ``visible`` retains every tool that must stay in the model-facing array:
     every core tool, every session-gated GUI surface tool, plus any tool we
     can't classify. ``deferrable`` is the candidate set for catalog entry.
     """
+    if config is None:
+        config = load_config()
     visible: List[Dict[str, Any]] = []
     deferrable: List[Dict[str, Any]] = []
     for td in tool_defs:
@@ -299,7 +325,7 @@ def classify_tools(tool_defs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]
             # Should never happen — bridge tools are added after classification —
             # but be defensive.
             continue
-        if is_deferrable_tool_name(name):
+        if is_deferrable_tool_name(name, config):
             deferrable.append(td)
         else:
             visible.append(td)
@@ -910,10 +936,10 @@ def assemble_tool_defs(
 ) -> AssemblyResult:
     """Return the tool-defs list the model should actually see.
 
-    When tool search is inactive (off, no deferrable tools, or below
-    threshold), this is a passthrough. When active, MCP and plugin tools
-    are stripped from the visible list and replaced with the three bridge
-    tools. Core tools are *never* deferred regardless of config.
+    When tool search is inactive (off or no deferrable tools), this is a
+    passthrough. When active, eligible tools are stripped from the visible
+    list and replaced with the three bridge tools. Core tools remain direct
+    unless the explicit fail-closed safe-lazy mode marks them eligible.
 
     Idempotent: calling with bridge tools already in the input is a no-op
     (they classify as non-core/non-deferrable but their names are reserved,
@@ -927,7 +953,7 @@ def assemble_tool_defs(
     incoming = [td for td in tool_defs
                 if (td.get("function") or {}).get("name") not in BRIDGE_TOOL_NAMES]
 
-    visible, deferrable = classify_tools(incoming)
+    visible, deferrable = classify_tools(incoming, config)
     if not deferrable:
         return AssemblyResult(tool_defs=incoming, activated=False)
 
@@ -1078,7 +1104,7 @@ def dispatch_tool_search(args: Dict[str, Any],
     else:
         limit = max(1, min(config.max_search_limit, _safe_int(raw_limit, config.search_default_limit)))
 
-    _, deferrable = classify_tools(current_tool_defs)
+    _, deferrable = classify_tools(current_tool_defs, config)
     catalog = build_catalog(deferrable)
 
     results: List[Dict[str, Any]] = []
@@ -1151,7 +1177,7 @@ def dispatch_tool_describe(args: Dict[str, Any],
             "Retry with fewer names per call."
         )
 
-    _, deferrable = classify_tools(current_tool_defs)
+    _, deferrable = classify_tools(current_tool_defs, config)
     by_name: Dict[str, Dict[str, Any]] = {}
     for td in deferrable:
         fn = td.get("function") or {}
@@ -1168,7 +1194,7 @@ def dispatch_tool_describe(args: Dict[str, Any],
                 "description": fn.get("description", ""),
                 "parameters": fn.get("parameters", {}),
             }
-        elif _describe_classification(name) == "not_deferrable":
+        elif _describe_classification(name, config) == "not_deferrable":
             errors[name] = (
                 f"'{name}' is not a deferrable tool. If you see it in the tools list "
                 "already, call it directly; otherwise check the spelling against tool_search."
@@ -1185,7 +1211,10 @@ def dispatch_tool_describe(args: Dict[str, Any],
     return json.dumps(result, ensure_ascii=False)
 
 
-def scoped_deferrable_names(tool_defs: List[Dict[str, Any]]) -> frozenset[str]:
+def scoped_deferrable_names(
+    tool_defs: List[Dict[str, Any]],
+    config: Optional[ToolSearchConfig] = None,
+) -> frozenset[str]:
     """Return the set of deferrable tool names present in ``tool_defs``.
 
     ``tool_defs`` is expected to be the *pre-assembly* tool list for the
@@ -1197,10 +1226,12 @@ def scoped_deferrable_names(tool_defs: List[Dict[str, Any]]) -> frozenset[str]:
     ``tool_executor`` unwrap so a restricted-toolset session can never invoke
     an out-of-scope tool via the bridge.
     """
+    if config is None:
+        config = load_config()
     names: set[str] = set()
     for td in tool_defs:
         name = (td.get("function") or {}).get("name", "")
-        if name and is_deferrable_tool_name(name):
+        if name and is_deferrable_tool_name(name, config):
             names.add(name)
     return frozenset(names)
 
