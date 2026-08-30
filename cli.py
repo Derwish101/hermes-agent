@@ -5352,9 +5352,23 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         self.disabled_toolsets = parse_config_string_list(CLI_CONFIG["agent"].get("disabled_toolsets"))
 
         if toolsets and "all" not in toolsets and "*" not in toolsets:
-            # Validate each toolset — MCP server names are resolved via
-            # live registry aliases (registered during discover_mcp_tools),
-            # but discovery hasn't run yet at this point, so exclude them.
+            # Plugin toolsets are dynamic registry entries. Discover enabled
+            # plugins before validation; otherwise a valid plugin toolset is
+            # mislabeled as unknown even though the plugin is loaded later
+            # during agent construction. Discovery is idempotent. If it fails,
+            # validation remains fail-closed and reports the unregistered name.
+            try:
+                from hermes_cli.plugins import discover_plugins
+
+                discover_plugins()
+            except Exception:
+                logger.warning(
+                    "plugin discovery failed before CLI toolset validation",
+                    exc_info=True,
+                )
+            # MCP server names are resolved via live registry aliases
+            # (registered during discover_mcp_tools), but MCP discovery hasn't
+            # run yet at this point, so exclude configured server names.
             mcp_names = set((CLI_CONFIG.get("mcp_servers") or {}).keys())
             invalid = [t for t in toolsets if not validate_toolset(t) and t not in mcp_names]
             if invalid:
