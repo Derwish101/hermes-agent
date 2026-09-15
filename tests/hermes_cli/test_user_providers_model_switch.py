@@ -14,6 +14,17 @@ from hermes_cli import runtime_provider as rp
 def _no_live_builtin_provider_probes(monkeypatch):
     """Keep picker tests offline: builtin-provider catalog fetches hit the network."""
     monkeypatch.setattr("hermes_cli.models.fetch_api_models", lambda *_a, **_kw: None)
+    # Native Ollama probing and the persistent endpoint cache are independent
+    # discovery paths. Neither may consult the host's running local service.
+    monkeypatch.setattr("hermes_cli.models_local.fetch_ollama_local_models", lambda *_a, **_kw: None)
+
+    def uncached_fetch(api_key, base_url, **kwargs):
+        from hermes_cli import models
+        if kwargs.pop("cache_only", False):
+            return None
+        return models.fetch_api_models(api_key, base_url, **kwargs)
+
+    monkeypatch.setattr("hermes_cli.models.cached_fetch_api_models", uncached_fetch)
     monkeypatch.setattr(
         "hermes_cli.models.cached_provider_model_ids", lambda *_a, **_kw: []
     )

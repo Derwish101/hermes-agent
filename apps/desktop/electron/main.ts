@@ -240,6 +240,7 @@ import { createIntroRevealWindowController } from './intro-reveal-window'
 import { createLinkTitleWindow, guardLinkTitleSession, readLinkTitleWindowTitle } from './link-title-window'
 import { createLocalBackendLifecycle, waitForTeardown } from './local-backend-lifecycle'
 import { ensureMainWindow } from './main-window-lifecycle'
+import { readManagedDesktopState, requestManagedLocalUpdate, waitForManagedClearance, waitForManagedUpdate } from './managed-local-update'
 import {
   assertManagedUpdatePreflightClear,
   executeManagedRemoteUpdate,
@@ -2434,6 +2435,49 @@ function relaunchIntoSwappedBundle() {
 async function waitForUpdateToFinish() {
   let announced = false
 
+  const managedRoot = resolveUpdateRoot()
+
+  const managedState = await waitForManagedClearance(managedRoot, async state => {
+    await advanceBootProgress('backend.update-wait', state.message || 'Hermes is finishing an update…', 12)
+  }, localBackendLifecycle.signal)
+
+  if (managedState?.run_id) {
+    // Verification needs this backend to start. Observe its outcome in the
+    // background so a relaunched app can report the exact worker's result.
+    void (async () => {
+      let state = managedState
+      const seenPath = path.join(app.getPath('userData'), 'managed-update-seen.json')
+
+      while (!state.terminal && Date.now() < (state.deadline || 0) * 1000 + 120_000) {
+        await new Promise(resolve => setTimeout(resolve, 2000))
+        const latest = await readManagedDesktopState(managedRoot)
+
+        if (!latest || latest.run_id !== managedState.run_id) {
+          return
+        }
+
+        state = latest
+      }
+
+      if (!state.terminal) {
+        return
+      }
+
+      try {
+        if (JSON.parse(fs.readFileSync(seenPath, 'utf8')).run_id === state.run_id) {
+          return
+        }
+      } catch { /* No previous outcome acknowledgement. */ }
+
+      fs.writeFileSync(seenPath, JSON.stringify({ run_id: state.run_id }))
+      rememberLog(`[updates] managed outcome ${state.run_id}: ${state.phase}`)
+
+      if (state.ok !== true) {
+        dialog.showErrorBox('Hermes update did not finish', state.message || 'The previous installation was retained. Check the updater status for details.')
+      }
+    })().catch(error => rememberLog(`[updates] managed outcome check failed: ${error}`))
+  }
+
   const outcome = await waitForUpdateClearance(updateGateDeps(), {
     signal: localBackendLifecycle.signal,
     onWaitTick: async reason => {
@@ -4537,6 +4581,27 @@ function preflightStateDb(hermesHome, rememberLog) {
 // to leave. Checkouts that predate the script get the manual card once.
 async function applyUpdatesPosixHandoff(opts: any) {
   const updateRoot = resolveUpdateRoot()
+
+  try {
+    const managed = await requestManagedLocalUpdate(updateRoot)
+
+    if (managed) {
+      rememberLog(`[updates] managed update accepted: ${managed.run_id}`)
+
+      const outcome = await waitForManagedUpdate(managed, state => {
+        emitUpdateProgress({ stage: 'prepare', message: state.message || `Hermes update: ${state.phase}`, percent: null })
+      })
+
+      return { ...outcome, managed: true, runId: managed.run_id }
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+
+    emitUpdateProgress({ stage: 'error', message, percent: null })
+
+    return { ok: false, error: 'managed-update-failed', message }
+  }
+
   const handoff = resolvePosixScriptHandoff(updateRoot)
 
   if (!handoff) {

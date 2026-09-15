@@ -47,6 +47,11 @@ def _run_cmd_update(monkeypatch, impl, *, reexec: bool):
     """Run cmd_update with everything external mocked; return the events."""
     events = {"order": [], "exit_codes": [], "receipts": []}
 
+    # This module exercises the stock updater boundary itself. A managed
+    # installation routes before that boundary, so make the fixture's intent
+    # explicit even when the repository-wide managed flag is enabled.
+    monkeypatch.setattr("hermes_cli.managed_update.managed_install", lambda repo: None)
+
     def fake_impl(args, gateway_mode=False):
         events["order"].append("impl")
         impl(args, gateway_mode=gateway_mode)

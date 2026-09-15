@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from hermes_cli.update_cmd_fleet import _GatewayRestartOutcome
 
 from hermes_cli.main import cmd_update
 
@@ -35,6 +36,9 @@ def _make_run_side_effect(
 
     def side_effect(cmd, **kwargs):
         joined = " ".join(str(c) for c in cmd)
+
+        if joined.endswith("config --local --get hermes.managedUpdater"):
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
 
         if "rev-parse" in joined and "--abbrev-ref" in joined:
             return subprocess.CompletedProcess(cmd, 0, stdout=f"{branch}\n", stderr="")
@@ -88,7 +92,17 @@ class TestUpdateYesConfigMigration:
 
         args = SimpleNamespace(yes=True)
 
-        with patch("builtins.input") as mock_input:
+        with patch("hermes_cli.update_cmd._restart_gateway_fleet_after_update", return_value=_GatewayRestartOutcome(
+            incomplete=False,
+            phase_errors=[],
+            pre_restart_gateway_pids=[],
+            restarted_services=[],
+            failed_or_stale_units=[],
+            relaunched_profiles=[],
+            externally_supervised_profiles=[],
+            killed_pids=set(),
+            stopped_unmapped_pids=set(),
+        )), patch("hermes_cli.update_cmd._verify_fleet_after_update") as _mock_verify, patch("builtins.input") as mock_input:
             cmd_update(args)
             # Never prompted the user.
             mock_input.assert_not_called()
@@ -139,7 +153,17 @@ class TestUpdateYesConfigMigration:
         # "Non-interactive session" branch instead of prompting.
         import sys as _sys
 
-        with patch("builtins.input", return_value="n") as mock_input, patch.object(
+        with patch("hermes_cli.update_cmd._restart_gateway_fleet_after_update", return_value=_GatewayRestartOutcome(
+            incomplete=False,
+            phase_errors=[],
+            pre_restart_gateway_pids=[],
+            restarted_services=[],
+            failed_or_stale_units=[],
+            relaunched_profiles=[],
+            externally_supervised_profiles=[],
+            killed_pids=set(),
+            stopped_unmapped_pids=set(),
+        )), patch("hermes_cli.update_cmd._verify_fleet_after_update") as _mock_verify, patch("builtins.input", return_value="n") as mock_input, patch.object(
             _sys.stdin, "isatty", return_value=True
         ), patch.object(_sys.stdout, "isatty", return_value=True):
             cmd_update(args)
@@ -191,6 +215,18 @@ class TestUnicodeDecodeErrorInUpdatePrompts:
         import sys as _sys
 
         with patch(
+            "hermes_cli.update_cmd._restart_gateway_fleet_after_update", return_value=_GatewayRestartOutcome(
+                incomplete=False,
+                phase_errors=[],
+                pre_restart_gateway_pids=[],
+                restarted_services=[],
+                failed_or_stale_units=[],
+                relaunched_profiles=[],
+                externally_supervised_profiles=[],
+                killed_pids=set(),
+                stopped_unmapped_pids=set(),
+            )
+        ), patch("hermes_cli.update_cmd._verify_fleet_after_update") as _mock_verify, patch(
             "builtins.input",
             side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte"),
         ), patch.object(_sys.stdin, "isatty", return_value=True), patch.object(

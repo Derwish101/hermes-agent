@@ -213,6 +213,10 @@ class TestCommandBoundaryFinalization:
 
         from hermes_cli import main as hermes_main
 
+        # This is a stock updater receipt test; a managed installation exits
+        # through its own worker before reaching this command boundary.
+        monkeypatch.setattr("hermes_cli.managed_update.managed_install", lambda repo: None)
+
         def _fake_impl(args, gateway_mode):
             ur.begin_update_receipt()
             ur.record_step("windows_preflight", False, "hermes.exe holds venv")

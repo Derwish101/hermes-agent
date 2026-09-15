@@ -2319,6 +2319,9 @@ def _update_preflight_handled(args) -> bool:
 
 def cmd_update(args):
     """Update Hermes Agent: hangup protection + update lock around ``_cmd_update_impl``."""
+    from hermes_cli.managed_update import route_cli_update
+
+    route_cli_update(PROJECT_ROOT, args)
     if _update_preflight_handled(args):
         return
     gateway_mode = getattr(args, "gateway", False)

@@ -437,6 +437,10 @@ if (MODE === 'existing') {
     ensurePackagedApp()
   }
   printArtifacts(validateBundle())
+} else if (MODE === 'bundle') {
+  // In-place updates install this exact .app directory; no mounted DMG is used.
+  ensurePackagedApp()
+  printArtifacts(validateBundle())
 } else {
   help()
 }

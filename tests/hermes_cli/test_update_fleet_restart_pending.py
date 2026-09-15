@@ -38,6 +38,9 @@ def _make_head_moved_side_effect(pre_sha="abc123", post_sha="def456"):
     def side_effect(cmd, **kwargs):
         joined = " ".join(str(c) for c in cmd)
 
+        if joined.endswith("config --local --get hermes.managedUpdater"):
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+
         if "rev-parse" in joined and "--abbrev-ref" in joined:
             return SimpleNamespace(returncode=0, stdout="main\n", stderr="")
 
@@ -60,6 +63,9 @@ def _make_up_to_date_side_effect(sha="abc123"):
 
     def side_effect(cmd, **kwargs):
         joined = " ".join(str(c) for c in cmd)
+
+        if joined.endswith("config --local --get hermes.managedUpdater"):
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
 
         if "rev-parse" in joined and "--abbrev-ref" in joined:
             return SimpleNamespace(returncode=0, stdout="main\n", stderr="")

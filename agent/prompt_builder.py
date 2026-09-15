@@ -320,8 +320,6 @@ TOOL_USE_ENFORCEMENT_GUIDANCE = (
     "it. When you say you will perform an action (e.g. 'I will run the tests', 'Let me check the file', 'I will create "
     "the project'), you MUST immediately make the corresponding tool call in the same response. Never end your turn "
     "with a promise of future action — execute it now.\n"
-    "Keep working until the task is actually complete. Do not stop with a summary of what you plan to do next time. If "
-    "you have tools available that can accomplish the task, use them instead of telling the user what you would do.\n"
     "Every response should either (a) contain tool calls that make progress, or (b) deliver a final result to the "
     "user. Responses that only describe intentions without acting are not acceptable."
 )
@@ -406,7 +404,6 @@ OPENAI_MODEL_EXECUTION_GUIDANCE = (
     "- Do not stop early when another tool call would materially improve the result.\n"
     "- If a tool returns empty, partial, or suspiciously narrow results, retry with a broader or different query or "
     "strategy before concluding.\n"
-    "- Keep calling tools until: (1) the task is complete, AND (2) you have verified the result.\n"
     "</tool_persistence>\n\n"
     "<mandatory_tool_use>\n"
     "NEVER answer these from memory or mental computation — ALWAYS use a tool:\n"
@@ -1318,16 +1315,22 @@ def _render_skills_index(
                 seen.add(name)
                 index_lines.append(f"    - {name}: {desc}" if desc else f"    - {name}")
     return (
-        "## Skills\n"
-        "Before replying, scan the skills below. If a skill matches or is even partially relevant to your "
-        "task, you MUST load it with skill_view(name) and follow its instructions. Err on the side of "
-        "loading — it is always better to have context you don't need than to miss critical steps, pitfalls, "
-        "or established workflows. Skills contain specialized knowledge — API endpoints, tool-specific "
-        "commands, and proven workflows that outperform general-purpose approaches. Load the skill "
-        f"even if you think you could handle the task with basic tools like {_basic_tools}. "
-        "Skills also encode the user's preferred approach, conventions, and quality standards for tasks like "
-        "code review, planning, and testing — load them even for tasks you already know how to do, because "
-        "the skill defines how it should be done here.\n"
+        "## Skills (mandatory)\n"
+        "Before replying, inspect the skills below only to identify direct task dependencies. "
+        "A task directly depends on a skill when it requires that skill's procedure, integration, "
+        "commands, templates, safety boundaries, or quality requirements. When a direct dependency "
+        "exists, you MUST load that skill with skill_view(name) and follow its instructions. "
+        "Do not load a skill for partial relevance, word overlap, broad domain similarity, or merely "
+        "because extra context might be useful. When several skills are directly required, load the "
+        "smallest complete set. If the current user instruction and general tools are sufficient, "
+        "do not load a skill. Desktop control requires the `computer-use` skill, and a task that uses "
+        "a specific SaaS or file integration requires the corresponding integration skill. "
+        "Safety-critical procedures are direct dependencies when the task crosses the boundary they govern.\n"
+        "Whenever the user asks you to configure, set up, install, enable, disable, modify, "
+        "or troubleshoot Hermes Agent itself — its CLI, config, models, providers, tools, "
+        "skills, voice, gateway, plugins, or any feature — load the `hermes-agent` skill "
+        "first. It has the actual commands (e.g. `hermes config set …`, `hermes tools`, "
+        "`hermes setup`) so you don't have to guess or invent workarounds.\n"
         "If a skill has issues, fix it with skill_manage(action='patch').\n"
         "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
         "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
@@ -1335,7 +1338,7 @@ def _render_skills_index(
         "<available_skills>\n"
         + "\n".join(index_lines) + "\n"
         "</available_skills>\n\n"
-        "Only proceed without loading a skill if genuinely none are relevant to the task."
+        "Proceed without loading a skill whenever the task has no direct skill dependency."
         + hidden_note
     )
 

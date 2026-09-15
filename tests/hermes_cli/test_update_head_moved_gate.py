@@ -26,6 +26,9 @@ def _make_head_moved_side_effect(pre_sha="abc123", post_sha="def456"):
     def side_effect(cmd, **kwargs):
         joined = " ".join(str(c) for c in cmd)
 
+        if joined.endswith("config --local --get hermes.managedUpdater"):
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+
         # git rev-parse --abbrev-ref HEAD  (get current branch)
         if "rev-parse" in joined and "--abbrev-ref" in joined:
             return SimpleNamespace(returncode=0, stdout="main\n", stderr="")
@@ -53,6 +56,9 @@ def _make_head_pinned_side_effect(sha="abc123"):
 
     def side_effect(cmd, **kwargs):
         joined = " ".join(str(c) for c in cmd)
+
+        if joined.endswith("config --local --get hermes.managedUpdater"):
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
 
         if "rev-parse" in joined and "--abbrev-ref" in joined:
             return SimpleNamespace(returncode=0, stdout="HEAD\n", stderr="")
@@ -113,6 +119,7 @@ def _patch_update_deps(monkeypatch, tmp_path, run_side_effect):
     monkeypatch.setattr(main_install_repair, "_clear_update_incomplete_marker", lambda: None)
     # Gateway restart path (called after a successful update).
     monkeypatch.setattr(update_cmd, "_finish_dashboard_update_cleanup", lambda *a, **k: None)
+    monkeypatch.setattr(update_cmd, "_verify_fleet_after_update", lambda *a, **k: None)
     # Keep the (now surfaced — #78574) gateway auto-restart phase away from
     # this machine's real gateways: discovery returns nothing, systemd is
     # unsupported, so the phase is a clean no-op for both snapshots.
