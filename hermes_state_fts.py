@@ -11,7 +11,7 @@ from typing import Sequence
 
 from hermes_constants import get_hermes_home
 from hermes_state_common import (FTS_CJK_STALE_KEY, FTS_STALE_KEY, _FTS_CJK_TRIGGERS, _FTS_TRIGGERS,
-    routed_sessions_setting)
+    fts_trigram_disabled, routed_sessions_setting)
 from hermes_state_errors import is_fts_scoped_corruption_error, is_sqlite_lock_error
 
 # caplog tests pin the "hermes_state" logger name.
@@ -328,6 +328,15 @@ class SessionFtsSetupMixin:
     def _ensure_fts_schema(self, cursor: sqlite3.Cursor, table_name: str, ddl: str) -> bool:
         status = self._fts_table_probe(cursor, table_name)
         if status is None:
+            return False
+        if table_name == "messages_fts_trigram" and fts_trigram_disabled():
+            cursor.executescript(
+                "DROP TRIGGER IF EXISTS messages_fts_trigram_insert;"
+                "DROP TRIGGER IF EXISTS messages_fts_trigram_delete;"
+                "DROP TRIGGER IF EXISTS messages_fts_trigram_update;"
+                "DROP TABLE IF EXISTS messages_fts_trigram;"
+                "DROP VIEW IF EXISTS messages_fts_trigram_src;"
+            )
             return False
         try:
             # Run even when the table exists: recreates triggers a no-FTS5 runtime dropped.
