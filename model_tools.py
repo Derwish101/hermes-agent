@@ -738,7 +738,14 @@ def _dispatch_bridge_tool(function_name: str, function_args: Dict[str, Any],
         return None, (underlying_name, underlying_args)
     # Defense in depth: resolve_underlying_call only checks the global
     # registry; also require membership in the session-scoped catalog.
-    if underlying_name not in ts.scoped_deferrable_names(current_defs):
+    allowed_names = ts.scoped_deferrable_names(current_defs)
+    # Old sessions may invoke the now-ambient permit issuer via tool_call.
+    # Retain the real session-catalog check; no other core tool gets this path.
+    if underlying_name == "recipient_action_gate" and any(
+        td.get("function", td).get("name") == underlying_name for td in current_defs
+    ):
+        allowed_names = set(allowed_names) | {underlying_name}
+    if underlying_name not in allowed_names:
         return tool_error(f"'{underlying_name}' is not available in this session. "
                           "Use tool_search to find tools you can call."), None
     # Validate against the deferred tool's concrete schema — the generic
@@ -834,6 +841,19 @@ def _execute_tool(function_name: str, function_args: Dict[str, Any], original_ar
     def _dispatch(next_args: Dict[str, Any]) -> Any:
         from tools.connectors import dispatch_connector_call, is_connector_name
         if is_connector_name(function_name):
+            # Connectors bypass the registry: gate the final middleware payload
+            # here, immediately before transport, even when hooks are skipped.
+            try:
+                from tools.recipient_action_gate import enforce_tool_dispatch
+                blocked = enforce_tool_dispatch(
+                    function_name, next_args,
+                    session_id=str(ids.session_id or ""), user_task=str(user_task or ""),
+                )
+            except Exception as exc:
+                blocked = f"Recipient action gate failed: {exc}"
+            if blocked:
+                return tool_error(blocked, blocked=True,
+                                  error_type="recipient_action_gate", tool=function_name)
             return dispatch_connector_call(function_name, next_args, ids.tool_call_id)
         return registry.dispatch(function_name, next_args, **dispatch_kwargs)
 

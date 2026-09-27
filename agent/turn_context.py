@@ -718,6 +718,15 @@ def _tick_memory_nudge(agent: Any) -> bool:
     return False
 
 
+def _set_current_user_task(agent: Any, original_user_message: Any) -> str:
+    """Capture direct turn text before API-only memory or plugin context."""
+    from agent.message_content import flatten_message_text
+    value = (original_user_message if isinstance(original_user_message, str)
+             else flatten_message_text(original_user_message))
+    agent._current_user_task = value
+    return value
+
+
 def _emit_reaction(agent: Any, original_user_message: Any) -> None:
     """Cosmetic side-signal: detect an affection reaction so the host can play hearts.
     Token-free, never touches the conversation, never fatal."""
@@ -1072,6 +1081,7 @@ def build_turn_context(
 
     # Preserve the original user message (no nudge injection).
     original_user_message = persist_user_message if persist_user_message is not None else user_message
+    _set_current_user_task(agent, original_user_message)
     should_review_memory = _tick_memory_nudge(agent)
     _emit_reaction(agent, original_user_message)
 
