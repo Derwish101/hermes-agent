@@ -1495,18 +1495,42 @@ def _run_no_agent_job(
     except Exception:
         logger.debug("Job '%s': no_agent .env reload failed", job_id, exc_info=True)
 
-    script_path = job.get("script")
+    script_path = str(job.get("script") or "")
     # Legacy/hand-edited no_agent job without a script: pause it, or it re-fires every tick.
-    if not str(script_path or "").strip():
+    if not script_path.strip():
         from cron.jobs import NO_AGENT_WITHOUT_SCRIPT_ERROR
 
         return _block_and_pause_job(job_id, job_name, NO_AGENT_WITHOUT_SCRIPT_ERROR)
 
+    gate_error = None
+    env_overlay: dict[str, str] = {}
+    try:
+        from tools.recipient_action_gate import prepare_no_agent_script_run, guard_no_agent_script, gate_mode
+
+        if gate_mode() != "off":
+            gate_script_path = Path(script_path).expanduser()
+            if not gate_script_path.is_absolute():
+                gate_script_path = _get_hermes_home() / "scripts" / gate_script_path
+            env_overlay, allowlisted, gate_error = prepare_no_agent_script_run(
+                gate_script_path.resolve(), job_id=job_id
+            )
+            if not allowlisted and not gate_error:
+                gate_error = guard_no_agent_script(gate_script_path.resolve())
+    except Exception as exc:
+        gate_error = (
+            "no_agent script blocked: action-gate inspection failed "
+            f"({type(exc).__name__})"
+        )
+
     # Pass workdir as subprocess cwd; never os.chdir() (leaks into concurrent gateway sessions).
     _job_workdir = _resolve_job_workdir(job, job_id)
     try:
-        ok, output = _run_job_script_with_claim_heartbeat(
-            job, script_path, workdir=_job_workdir, cancel_event=cancel_event)
+        if gate_error:
+            ok, output = False, gate_error
+        else:
+            ok, output = _run_job_script_with_claim_heartbeat(
+                job, script_path, workdir=_job_workdir, cancel_event=cancel_event,
+                **({"extra_env": env_overlay} if env_overlay else {}))
     except Exception as exc:
         logger.exception("Job '%s': script execution raised unexpectedly", job_id)
         ok, output = False, f"Script execution failed: {exc}"
